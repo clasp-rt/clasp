@@ -1,0 +1,191 @@
+use clasp_core::{ByteSink, ErrorKind};
+use clasp_fmt::LayoutConfig;
+
+#[derive(Clone, Drop)]
+pub struct DynError {
+    pub kind: ErrorKind,
+    pub target: Vec<u8>,
+    pub short: Option<u8>,
+    pub detail: String,
+    pub suggestion: Option<String>,
+    pub usage: Option<String>,
+}
+
+impl DynError {
+    pub fn new(kind: ErrorKind, target: &[u8], detail: &str) -> DynError {
+        DynError {
+            kind,
+            target: target.to_vec(),
+            short: None,
+            detail: String::from(detail),
+            suggestion: None,
+            usage: None,
+        }
+    }
+
+    pub fn unknown_short(ch: u8) -> DynError {
+        DynError {
+            kind: ErrorKind::UnknownFlag,
+            target: Vec::new(),
+            short: Some(ch),
+            detail: String::new(),
+            suggestion: None,
+            usage: None,
+        }
+    }
+
+    pub fn with_suggestion(mut self, suggestion: Option<String>) -> DynError {
+        self.suggestion = suggestion;
+        self
+    }
+
+    pub fn with_usage(mut self, usage: String) -> DynError {
+        if usage.as_bytes().len() > 0 {
+            self.usage = Some(usage);
+        }
+        self
+    }
+}
+
+#[derive(Drop)]
+pub enum DynOutcome {
+    Help(String),
+    Version(String, String),
+    Error(DynError),
+}
+
+pub fn write_dyn_error<W: ByteSink>(err: &DynError, cfg: &LayoutConfig, out: &mut W) {
+    out.write_str(cfg.theme.error);
+    out.write_str("error:");
+    out.write_str(cfg.theme.reset);
+    out.write_byte(b' ');
+    match err.kind {
+        ErrorKind::UnknownFlag => {
+            out.write_str("unknown flag: ");
+            out.write_str(cfg.theme.flag);
+            if let Some(ch) = err.short {
+                out.write_byte(b'-');
+                out.write_byte(ch);
+            } else {
+                out.write_str("--");
+                out.write_bytes(err.target.as_slice());
+            }
+            out.write_str(cfg.theme.reset);
+        }
+        ErrorKind::UnknownCommand => {
+            out.write_str("unknown command: ");
+            out.write_str(cfg.theme.flag);
+            out.write_bytes(err.target.as_slice());
+            out.write_str(cfg.theme.reset);
+        }
+        ErrorKind::MissingValue => {
+            out.write_str("missing value for: ");
+            out.write_str(cfg.theme.flag);
+            out.write_bytes(err.target.as_slice());
+            out.write_str(cfg.theme.reset);
+        }
+        ErrorKind::UnexpectedValue => {
+            out.write_str("unexpected value: ");
+            out.write_bytes(err.target.as_slice());
+        }
+        ErrorKind::MissingRequired => {
+            out.write_str("missing required argument: ");
+            out.write_str(cfg.theme.placeholder);
+            out.write_bytes(err.target.as_slice());
+            out.write_str(cfg.theme.reset);
+        }
+        ErrorKind::InvalidValue => {
+            out.write_str("invalid value for ");
+            out.write_str(cfg.theme.flag);
+            out.write_bytes(err.target.as_slice());
+            out.write_str(cfg.theme.reset);
+            if err.detail.as_bytes().len() > 0 {
+                out.write_str(": ");
+                out.write_str(err.detail.as_str());
+            }
+        }
+        ErrorKind::UnexpectedPositional => {
+            out.write_str("unexpected argument: ");
+            out.write_bytes(err.target.as_slice());
+        }
+        ErrorKind::MissingCommand => {
+            out.write_str("missing subcommand");
+        }
+        ErrorKind::Conflict => {
+            out.write_str("conflicting arguments: ");
+            out.write_str(err.detail.as_str());
+        }
+        ErrorKind::Needs => {
+            out.write_str("missing required dependency: ");
+            out.write_str(err.detail.as_str());
+        }
+        ErrorKind::OneOf => {
+            out.write_str("expected exactly one of: ");
+            out.write_str(err.detail.as_str());
+        }
+        ErrorKind::AnyOf => {
+            out.write_str("expected at least one of: ");
+            out.write_str(err.detail.as_str());
+        }
+        ErrorKind::DuplicateArg => {
+            out.write_str("the argument '");
+            out.write_str(cfg.theme.flag);
+            out.write_bytes(err.target.as_slice());
+            out.write_str(cfg.theme.reset);
+            out.write_str("' cannot be used multiple times");
+        }
+        ErrorKind::RequiresEquals => {
+            out.write_str("equal sign is needed when assigning values to '");
+            out.write_str(cfg.theme.flag);
+            out.write_bytes(err.target.as_slice());
+            out.write_str(cfg.theme.reset);
+            out.write_byte(b'\'');
+        }
+        ErrorKind::TooFewValues => {
+            out.write_str("not enough values for '");
+            out.write_str(cfg.theme.flag);
+            out.write_bytes(err.target.as_slice());
+            out.write_str(cfg.theme.reset);
+            out.write_byte(b'\'');
+            if err.detail.as_bytes().len() > 0 {
+                out.write_str(": ");
+                out.write_str(err.detail.as_str());
+            }
+        }
+        ErrorKind::TooManyValues => {
+            out.write_str("too many values for '");
+            out.write_str(cfg.theme.flag);
+            out.write_bytes(err.target.as_slice());
+            out.write_str(cfg.theme.reset);
+            out.write_byte(b'\'');
+            if err.detail.as_bytes().len() > 0 {
+                out.write_str(": ");
+                out.write_str(err.detail.as_str());
+            }
+        }
+    }
+    if let Some(suggestion) = &err.suggestion {
+        out.write_str("\n  ");
+        out.write_str(cfg.theme.tip);
+        out.write_str("tip:");
+        out.write_str(cfg.theme.reset);
+        out.write_str(" did you mean '");
+        out.write_str(cfg.theme.flag);
+        out.write_str(suggestion.as_str());
+        out.write_str(cfg.theme.reset);
+        out.write_str("'?");
+    }
+    if let Some(usage) = &err.usage {
+        out.write_str("\n\n");
+        out.write_str(cfg.theme.header);
+        out.write_str("Usage:");
+        out.write_str(cfg.theme.reset);
+        out.write_byte(b' ');
+        out.write_str(usage.as_str());
+    }
+    out.write_str("\n\nFor more information, try '");
+    out.write_str(cfg.theme.flag);
+    out.write_str("--help");
+    out.write_str(cfg.theme.reset);
+    out.write_str("'.\n");
+}

@@ -1,0 +1,30 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], eqb, false, length, ltb, not, true, ℕ, ⊤, ◌&&◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌||◌
+from native.List use get_elem?
+
+abbrev pub byte_in : ℕ → List ℕ → Bool
+byte_in _ [] = false
+byte_in b (x ∷ xs) = eqb b x || byte_in b xs
+
+abbrev pub ValidShort : Option ℕ → Type 0
+ValidShort None = ⊤
+ValidShort (Some b) = (33 ≤ b) × (b ≤ 126) × (b ≢ 45)
+
+abbrev pub ValidLongBytes : List ℕ → Type 0
+ValidLongBytes [] = ⊥
+ValidLongBytes (b ∷ rest) = (b ≢ 45) × (byte_in 61 (b ∷ rest) ≡ false)
+
+abbrev pub ValidLong : Option (List ℕ) → Type 0
+ValidLong None = ⊤
+ValidLong (Some bs) = ValidLongBytes bs
+
+abbrev pub NoDupShorts : List (Option ℕ) → Type 0
+NoDupShorts [] = ⊤
+NoDupShorts (None ∷ rest) = NoDupShorts rest
+NoDupShorts (Some b ∷ rest) = ((i : ℕ) → get_elem? rest i ≢ Some (Some b)) × NoDupShorts rest
+
+abbrev pub NoDupLongs : List (Option (List ℕ)) → Type 0
+NoDupLongs [] = ⊤
+NoDupLongs (None ∷ rest) = NoDupLongs rest
+NoDupLongs (Some name ∷ rest) = ((i : ℕ) → get_elem? rest i ≢ Some (Some name)) × NoDupLongs rest

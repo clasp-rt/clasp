@@ -1,0 +1,339 @@
+use core::slice::words::find_byte;
+use crate::stream::ArgStream;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Token<'a> {
+    Short(u8),
+    Long(&'a [u8]),
+    Value(&'a [u8]),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LexError<'a> {
+    UnusedValue(&'a [u8]),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ValuePolicy {
+    Strict,
+    NegativeNumbers,
+    AllowHyphen,
+    RequireEquals,
+}
+
+pub fn is_negative_number(raw: &[u8]) -> bool {
+    let len = raw.len();
+    if len < 2 || raw[0] != b'-' {
+        return false;
+    }
+    let mut seen_digit = false;
+    let mut seen_dot = false;
+    let mut seen_exp = false;
+    let mut exp_sign_ok = false;
+    let mut exp_digit = false;
+    for i in 1..len {
+        let b = raw[i];
+        if b >= b'0' && b <= b'9' {
+            if seen_exp {
+                exp_digit = true;
+                exp_sign_ok = false;
+            } else {
+                seen_digit = true;
+            }
+        } else if b == b'.' && !seen_dot && !seen_exp {
+            seen_dot = true;
+        } else if (b == b'e' || b == b'E') && seen_digit && !seen_exp {
+            seen_exp = true;
+            exp_sign_ok = true;
+        } else if (b == b'+' || b == b'-') && exp_sign_ok {
+            exp_sign_ok = false;
+        } else {
+            return false;
+        }
+    }
+    if seen_exp { exp_digit } else { seen_digit }
+}
+
+#[derive(Clone, Copy)]
+enum LexState<'a> {
+    Normal,
+    Cluster(&'a [u8], usize),
+    Attached(&'a [u8]),
+    DashDash,
+    Raw,
+}
+
+#[derive(Drop)]
+pub struct Lexer<'a, S: Drop> {
+    stream: S,
+    state: LexState<'a>,
+    peeked: Option<&'a [u8]>,
+    current_raw: Option<&'a [u8]>,
+    at_arg_start: bool,
+}
+
+impl<'a, S: ArgStream<'a> + Drop> Lexer<'a, S> {
+    pub fn new(stream: S) -> Lexer<'a, S> {
+        Lexer {
+            stream,
+            state: LexState::Normal,
+            peeked: None,
+            current_raw: None,
+            at_arg_start: false,
+        }
+    }
+
+    fn pull_raw(&mut self) -> Option<&'a [u8]> {
+        match self.peeked {
+            Some(raw) => {
+                self.peeked = None;
+                Some(raw)
+            }
+            None => self.stream.next_arg(),
+        }
+    }
+
+    pub fn in_dash_dash(&self) -> bool {
+        match self.state {
+            LexState::DashDash => true,
+            _ => false,
+        }
+    }
+
+    pub fn enter_raw(&mut self) {
+        match self.state {
+            LexState::DashDash => {}
+            _ => self.state = LexState::Raw,
+        }
+        self.current_raw = None;
+        self.at_arg_start = false;
+    }
+
+    pub fn has_attached(&self) -> bool {
+        match self.state {
+            LexState::Attached(_) => true,
+            LexState::Cluster(bytes, pos) => pos < bytes.len() && bytes[pos] == b'=',
+            _ => false,
+        }
+    }
+
+    pub fn reject_attached(&mut self) -> Option<&'a [u8]> {
+        match self.state {
+            LexState::Attached(val) => {
+                self.state = LexState::Normal;
+                Some(val)
+            }
+            LexState::Cluster(bytes, pos) => {
+                if pos < bytes.len() && bytes[pos] == b'=' {
+                    self.state = LexState::Normal;
+                    let after = pos + 1;
+                    if after <= bytes.len() {
+                        Some(bytes.split_at(after).1)
+                    } else {
+                        Some(b"")
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn take_next_for_policy(&mut self, policy: ValuePolicy) -> Option<&'a [u8]> {
+        if policy == ValuePolicy::RequireEquals {
+            return None;
+        }
+        let Some(raw) = self.pull_raw() else {
+            return None;
+        };
+        if raw.len() == 2 && raw[0] == b'-' && raw[1] == b'-' {
+            self.peeked = Some(raw);
+            return None;
+        }
+        if policy == ValuePolicy::AllowHyphen {
+            return Some(raw);
+        }
+        if raw.len() >= 2 && raw[0] == b'-' {
+            if policy == ValuePolicy::NegativeNumbers && is_negative_number(raw) {
+                return Some(raw);
+            }
+            self.peeked = Some(raw);
+            return None;
+        }
+        Some(raw)
+    }
+
+    pub fn take_value_with(&mut self, policy: ValuePolicy) -> Option<&'a [u8]> {
+        self.current_raw = None;
+        self.at_arg_start = false;
+        match self.state {
+            LexState::Attached(val) => {
+                self.state = LexState::Normal;
+                Some(val)
+            }
+            LexState::Cluster(bytes, pos) => {
+                if pos < bytes.len() {
+                    if bytes[pos] == b'=' {
+                        self.state = LexState::Normal;
+                        let after = pos + 1;
+                        if after <= bytes.len() {
+                            return Some(bytes.split_at(after).1);
+                        }
+                        return Some(b"");
+                    }
+                    if policy == ValuePolicy::RequireEquals {
+                        return None;
+                    }
+                    self.state = LexState::Normal;
+                    Some(bytes.split_at(pos).1)
+                } else {
+                    self.state = LexState::Normal;
+                    self.take_next_for_policy(policy)
+                }
+            }
+            LexState::Normal => self.take_next_for_policy(policy),
+            LexState::DashDash | LexState::Raw => self.pull_raw(),
+        }
+    }
+
+    pub fn take_value(&mut self) -> Option<&'a [u8]> {
+        self.take_value_with(ValuePolicy::Strict)
+    }
+
+    pub fn take_raw_arg(&mut self) -> Option<&'a [u8]> {
+        self.current_raw = None;
+        self.at_arg_start = false;
+        match self.state {
+            LexState::Attached(val) => {
+                self.state = LexState::Normal;
+                Some(val)
+            }
+            LexState::Cluster(bytes, pos) => {
+                self.state = LexState::Normal;
+                if pos < bytes.len() {
+                    Some(bytes.split_at(pos).1)
+                } else {
+                    self.pull_raw()
+                }
+            }
+            LexState::Normal => self.pull_raw(),
+            LexState::DashDash | LexState::Raw => self.pull_raw(),
+        }
+    }
+
+    pub fn recover_unmatched_short(&mut self, allow_any_hyphen: bool) -> Option<&'a [u8]> {
+        if !self.at_arg_start {
+            return None;
+        }
+        let Some(raw) = self.current_raw else {
+            return None;
+        };
+        if allow_any_hyphen || is_negative_number(raw) {
+            self.state = LexState::Normal;
+            self.current_raw = None;
+            self.at_arg_start = false;
+            return Some(raw);
+        }
+        None
+    }
+
+    pub fn recover_unmatched_long(&mut self) -> Option<&'a [u8]> {
+        if !self.at_arg_start {
+            return None;
+        }
+        let Some(raw) = self.current_raw else {
+            return None;
+        };
+        self.state = LexState::Normal;
+        self.current_raw = None;
+        self.at_arg_start = false;
+        Some(raw)
+    }
+
+    pub fn next_token(&mut self) -> Result<Option<Token<'a>>, LexError<'a>> {
+        match self.state {
+            LexState::Attached(val) => {
+                self.state = LexState::Normal;
+                self.current_raw = None;
+                self.at_arg_start = false;
+                return Err(LexError::UnusedValue(val));
+            }
+            LexState::Cluster(bytes, pos) => {
+                if pos < bytes.len() {
+                    let b = bytes[pos];
+                    let next_pos = pos + 1;
+                    if next_pos < bytes.len() {
+                        self.state = LexState::Cluster(bytes, next_pos);
+                    } else {
+                        self.state = LexState::Normal;
+                    }
+                    self.at_arg_start = false;
+                    return Ok(Some(Token::Short(b)));
+                }
+                self.state = LexState::Normal;
+            }
+            LexState::DashDash | LexState::Raw => {
+                self.current_raw = None;
+                self.at_arg_start = false;
+                return match self.pull_raw() {
+                    Some(arg) => Ok(Some(Token::Value(arg))),
+                    None => Ok(None),
+                };
+            }
+            LexState::Normal => {}
+        }
+
+        let Some(arg) = self.pull_raw() else {
+            self.current_raw = None;
+            self.at_arg_start = false;
+            return Ok(None);
+        };
+
+        if arg.len() == 2 && arg[0] == b'-' && arg[1] == b'-' {
+            self.state = LexState::DashDash;
+            self.current_raw = None;
+            self.at_arg_start = false;
+            return match self.pull_raw() {
+                Some(next) => Ok(Some(Token::Value(next))),
+                None => Ok(None),
+            };
+        }
+
+        if arg.len() > 2 && arg[0] == b'-' && arg[1] == b'-' {
+            self.current_raw = Some(arg);
+            self.at_arg_start = true;
+            let body = arg.split_at(2).1;
+            match find_byte(b'=', body) {
+                Some(eq) => {
+                    if eq < body.len() {
+                        let (name, rest) = body.split_at(eq);
+                        if rest.len() >= 1 {
+                            let val = rest.split_at(1).1;
+                            self.state = LexState::Attached(val);
+                            return Ok(Some(Token::Long(name)));
+                        }
+                    }
+                    return Ok(Some(Token::Long(body)));
+                }
+                None => {
+                    return Ok(Some(Token::Long(body)));
+                }
+            }
+        }
+
+        if arg.len() >= 2 && arg[0] == b'-' {
+            self.current_raw = Some(arg);
+            self.at_arg_start = true;
+            let first = arg[1];
+            if arg.len() > 2 {
+                self.state = LexState::Cluster(arg, 2);
+            }
+            return Ok(Some(Token::Short(first)));
+        }
+
+        self.current_raw = None;
+        self.at_arg_start = false;
+        Ok(Some(Token::Value(arg)))
+    }
+}

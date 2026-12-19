@@ -1,0 +1,565 @@
+use crate::error::{Error, ErrorKind};
+use crate::global::{ChainedGlobals, GlobalSink, NoGlobals};
+use crate::help::{ByteSink, resolve_help_subcommand, write_help, write_usage_line, write_version};
+use crate::lex::{LexError, Lexer, Token, ValuePolicy, is_negative_number};
+use crate::parse::{FromBytes, SplitByte, bytes_eq, bytes_eq_ignore_ascii_case, parse_env_toggle};
+use crate::spec::{AncestorSpec, AppSpec, ArgKind, Spec};
+use crate::stream::{ArgStream, SliceStream};
+
+fn check(cond: bool)
+    panics_only_if { ⊤ }
+{
+    if !cond {
+        abort();
+    }
+}
+
+#[derive(Drop)]
+struct BufSink {
+    buf: [u8; 2048],
+    len: usize,
+}
+
+impl BufSink {
+    fn new() -> BufSink {
+        BufSink {
+            buf: [0; 2048],
+            len: 0,
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        let n = if self.len <= 2048 { self.len } else { 2048 };
+        self.buf.split_at(n).0
+    }
+}
+
+impl ByteSink for BufSink {
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for i in 0..bytes.len() {
+            if self.len < 2048 {
+                self.buf[self.len] = bytes[i];
+                self.len += 1;
+            }
+        }
+    }
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.len() == 0 {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let limit = haystack.len() - needle.len() + 1;
+    for i in 0..limit {
+        let mut matched = true;
+        for j in 0..needle.len() {
+            if j < haystack.len() - i {
+                if haystack[i + j] != needle[j] {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn lex_short_clusters_and_attached_value()
+    panics_only_if { ⊤ }
+{
+    let args: [&[u8]; 7] = [
+        b"-vvv",
+        b"-oout.bin",
+        b"-j=8",
+        b"-p==x",
+        b"-e=",
+        b"--jobs=8",
+        b"-",
+    ];
+    let mut lex = Lexer::new(SliceStream::new(&args));
+
+    check(lex.next_token() == Ok(Some(Token::Short(b'v'))));
+    check(lex.next_token() == Ok(Some(Token::Short(b'v'))));
+    check(lex.next_token() == Ok(Some(Token::Short(b'v'))));
+    check(lex.next_token() == Ok(Some(Token::Short(b'o'))));
+    check(match lex.take_value() {
+        Some(v) => bytes_eq(v, b"out.bin"),
+        None => false,
+    });
+    check(lex.next_token() == Ok(Some(Token::Short(b'j'))));
+    check(lex.has_attached());
+    check(match lex.take_value_with(ValuePolicy::RequireEquals) {
+        Some(v) => bytes_eq(v, b"8"),
+        None => false,
+    });
+    check(lex.next_token() == Ok(Some(Token::Short(b'p'))));
+    check(match lex.take_value() {
+        Some(v) => bytes_eq(v, b"=x"),
+        None => false,
+    });
+    check(lex.next_token() == Ok(Some(Token::Short(b'e'))));
+    check(match lex.take_value() {
+        Some(v) => bytes_eq(v, b""),
+        None => false,
+    });
+    check(match lex.next_token() {
+        Ok(Some(Token::Long(name))) => bytes_eq(name, b"jobs"),
+        _ => false,
+    });
+    check(lex.has_attached());
+    check(match lex.take_value() {
+        Some(v) => bytes_eq(v, b"8"),
+        None => false,
+    });
+    check(match lex.next_token() {
+        Ok(Some(Token::Value(v))) => bytes_eq(v, b"-"),
+        _ => false,
+    });
+    check(lex.next_token() == Ok(None));
+}
+
+#[test]
+fn lex_dash_dash_and_unused_attached()
+    panics_only_if { ⊤ }
+{
+    let args: [&[u8]; 5] = [b"--flag=oops", b"-v=bad", b"--", b"--not-a-flag", b"-x"];
+    let mut lex = Lexer::new(SliceStream::new(&args));
+
+    check(match lex.next_token() {
+        Ok(Some(Token::Long(n))) => bytes_eq(n, b"flag"),
+        _ => false,
+    });
+    check(match lex.next_token() {
+        Err(LexError::UnusedValue(v)) => bytes_eq(v, b"oops"),
+        _ => false,
+    });
+    check(lex.next_token() == Ok(Some(Token::Short(b'v'))));
+    check(match lex.reject_attached() {
+        Some(v) => bytes_eq(v, b"bad"),
+        None => false,
+    });
+    check(!lex.in_dash_dash());
+    check(match lex.next_token() {
+        Ok(Some(Token::Value(v))) => bytes_eq(v, b"--not-a-flag"),
+        _ => false,
+    });
+    check(lex.in_dash_dash());
+    check(match lex.next_token() {
+        Ok(Some(Token::Value(v))) => bytes_eq(v, b"-x"),
+        _ => false,
+    });
+    check(lex.next_token() == Ok(None));
+}
+
+#[test]
+fn lex_value_policies_negative_numbers_and_recovery()
+    panics_only_if { ⊤ }
+{
+    check(is_negative_number(b"-5"));
+    check(is_negative_number(b"-3.14"));
+    check(is_negative_number(b"-.5"));
+    check(is_negative_number(b"-1.5e-3"));
+    check(!is_negative_number(b"-"));
+    check(!is_negative_number(b"--"));
+    check(!is_negative_number(b"-."));
+    check(!is_negative_number(b"-1abc"));
+    check(!is_negative_number(b"-1e"));
+
+    let args: [&[u8]; 7] = [
+        b"--out",
+        b"--verbose",
+        b"--offset",
+        b"-42",
+        b"--pat",
+        b"--flaglike",
+        b"-3.5",
+    ];
+    let mut lex = Lexer::new(SliceStream::new(&args));
+
+    check(match lex.next_token() {
+        Ok(Some(Token::Long(n))) => bytes_eq(n, b"out"),
+        _ => false,
+    });
+    check(lex.take_value_with(ValuePolicy::Strict).is_none());
+    check(match lex.next_token() {
+        Ok(Some(Token::Long(n))) => bytes_eq(n, b"verbose"),
+        _ => false,
+    });
+    check(match lex.next_token() {
+        Ok(Some(Token::Long(n))) => bytes_eq(n, b"offset"),
+        _ => false,
+    });
+    check(match lex.take_value_with(ValuePolicy::NegativeNumbers) {
+        Some(v) => bytes_eq(v, b"-42"),
+        None => false,
+    });
+    check(match lex.next_token() {
+        Ok(Some(Token::Long(n))) => bytes_eq(n, b"pat"),
+        _ => false,
+    });
+    check(match lex.take_value_with(ValuePolicy::AllowHyphen) {
+        Some(v) => bytes_eq(v, b"--flaglike"),
+        None => false,
+    });
+    check(lex.next_token() == Ok(Some(Token::Short(b'3'))));
+    check(match lex.recover_unmatched_short(false) {
+        Some(v) => bytes_eq(v, b"-3.5"),
+        None => false,
+    });
+    check(lex.next_token() == Ok(None));
+}
+
+#[test]
+fn parse_primitives_delimiters_and_env_toggle()
+    panics_only_if { ⊤ }
+{
+    check(u16::from_bytes(b"42") == Some(42));
+    check(i32::from_bytes(b"-7") == Some(-7));
+    check(i32::allows_negative());
+    check(!u16::allows_negative());
+    check(u128::from_bytes(b"123456789012345678901234567890").is_some());
+    check(i128::from_bytes(b"-999999999999999999999").is_some());
+    check(f64::from_bytes(b"-3.25").is_some());
+    check(f32::from_bytes(b"0.5").is_some());
+    check(f64::allows_negative());
+    check(char::from_bytes(b",") == Some(','));
+    check(char::from_bytes(b"ab").is_none());
+    check(u8::from_bytes(b"999") == None);
+    check(parse_env_toggle(b"True") == Some(true));
+    check(parse_env_toggle(b"Off") == Some(false));
+    check(parse_env_toggle(b"0") == Some(false));
+    check(parse_env_toggle(b"maybe") == None);
+    check(bytes_eq_ignore_ascii_case(b"GlAcIeR", b"GLACIER"));
+
+    let mut sp = SplitByte::new(b"a,b,,c", b',');
+    check(match sp.next_part() {
+        Some(p) => bytes_eq(p, b"a"),
+        None => false,
+    });
+    check(match sp.next_part() {
+        Some(p) => bytes_eq(p, b"b"),
+        None => false,
+    });
+    check(match sp.next_part() {
+        Some(p) => bytes_eq(p, b""),
+        None => false,
+    });
+    check(match sp.next_part() {
+        Some(p) => bytes_eq(p, b"c"),
+        None => false,
+    });
+    check(sp.next_part().is_none());
+}
+
+#[derive(Drop)]
+struct CountSink {
+    v: u8,
+}
+
+impl<'a> GlobalSink<'a> for CountSink {
+    fn consume_global<S: ArgStream<'a> + Drop>(
+        &mut self,
+        tok: Token<'a>,
+        _lex: &mut Lexer<'a, S>,
+    ) -> Result<bool, Error<'a>> {
+        match tok {
+            Token::Short(b'v') => {
+                self.v = self.v.saturating_add(1);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
+#[derive(Drop)]
+struct FlagSink {
+    p: bool,
+}
+
+impl<'a> GlobalSink<'a> for FlagSink {
+    fn consume_global<S: ArgStream<'a> + Drop>(
+        &mut self,
+        tok: Token<'a>,
+        _lex: &mut Lexer<'a, S>,
+    ) -> Result<bool, Error<'a>> {
+        match tok {
+            Token::Short(b'p') => {
+                self.p = true;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
+#[test]
+fn chained_globals_dispatch_both_levels()
+    panics_only_if { ⊤ }
+{
+    let args: [&[u8]; 2] = [b"-vv", b"-p"];
+    let mut lex = Lexer::new(SliceStream::new(&args));
+    let mut root_none = NoGlobals;
+    let mut root_g = CountSink { v: 0 };
+    let mut mid_g = FlagSink { p: false };
+
+    let mut c1 = ChainedGlobals {
+        parent: &mut root_none,
+        local: &mut root_g,
+    };
+    let mut c2 = ChainedGlobals {
+        parent: &mut c1,
+        local: &mut mid_g,
+    };
+
+    for _ in 0..4 {
+        let Ok(Some(tok)) = lex.next_token() else {
+            break;
+        };
+        let handled = match c2.consume_global(tok, &mut lex) {
+            Ok(b) => b,
+            Err(_) => false,
+        };
+        check(handled);
+    }
+    check(root_g.v == 2);
+    check(mid_g.p);
+}
+
+const ROOT_GLOBALS: [Spec; 1] = [Spec {
+    short: Some("v"),
+    long: Some("verbose"),
+    aliases: &[],
+    kind: ArgKind::Count,
+    help: "Increase verbosity",
+    heading: None,
+    global: true,
+    hidden: false,
+    allow_hyphen: false,
+}];
+
+const LEAF_ARGS: [Spec; 1] = [Spec {
+    short: None,
+    long: Some("color"),
+    aliases: &["colour"],
+    kind: ArgKind::Toggle {
+        neg: "no-color",
+        default_on: true,
+        env: None,
+    },
+    help: "Color output",
+    heading: None,
+    global: false,
+    hidden: false,
+    allow_hyphen: false,
+}];
+
+const ROOT_ANCESTOR: AncestorSpec = AncestorSpec {
+    name: "rzip",
+    globals: &ROOT_GLOBALS,
+    parent: None,
+};
+
+const LEAF_SPEC: AppSpec = AppSpec {
+    name: "add",
+    version: None,
+    about: "Add remote",
+    long_about: None,
+    after_help: None,
+    parent: Some(&ROOT_ANCESTOR),
+    args: &LEAF_ARGS,
+    globals: &[],
+    commands: &[],
+    subcommand_required: false,
+};
+
+#[test]
+fn streaming_help_includes_inherited_globals_and_toggles()
+    panics_only_if { ⊤ }
+{
+    let mut sink = BufSink::new();
+    write_help(&LEAF_SPEC, &mut sink);
+    let out = sink.as_bytes();
+    check(contains(out, b"rzip add"));
+    check(contains(out, b"--color / --no-color"));
+    check(contains(out, b"[aliases: colour]"));
+    check(contains(out, b"GLOBAL OPTIONS:"));
+    check(contains(out, b"--verbose..."));
+
+    let mut vsink = BufSink::new();
+    write_version("rzip", "0.1.0", &mut vsink);
+    check(bytes_eq(vsink.as_bytes(), b"rzip 0.1.0\n"));
+}
+
+const SHADOW_PARENT_GLOBALS: [Spec; 2] = [
+    Spec {
+        short: Some("v"),
+        long: None,
+        aliases: &[],
+        kind: ArgKind::Flag { env: Some("APP_V") },
+        help: "Parent short verbose",
+        heading: None,
+        global: true,
+        hidden: false,
+        allow_hyphen: false,
+    },
+    Spec {
+        short: None,
+        long: Some("hidden-g"),
+        aliases: &[],
+        kind: ArgKind::Flag { env: None },
+        help: "Hidden",
+        heading: None,
+        global: true,
+        hidden: true,
+        allow_hyphen: false,
+    },
+];
+
+const SHADOW_PARENT_ANC: AncestorSpec = AncestorSpec {
+    name: "root",
+    globals: &SHADOW_PARENT_GLOBALS,
+    parent: None,
+};
+
+const SHADOW_CHILD_ARGS: [Spec; 2] = [
+    Spec {
+        short: Some("v"),
+        long: None,
+        aliases: &[],
+        kind: ArgKind::Flag {
+            env: Some("CHILD_V"),
+        },
+        help: "Child short verbose",
+        heading: None,
+        global: false,
+        hidden: false,
+        allow_hyphen: false,
+    },
+    Spec {
+        short: None,
+        long: None,
+        aliases: &[],
+        kind: ArgKind::Pos {
+            value_name: "target",
+            env: Some("TARGET_ENV"),
+            required: false,
+            variadic: false,
+            possible_values: &[],
+            last: false,
+            trailing: false,
+        },
+        help: "Target path",
+        heading: None,
+        global: false,
+        hidden: false,
+        allow_hyphen: false,
+    },
+];
+
+const SHADOW_CHILD_SPEC: AppSpec = AppSpec {
+    name: "sub",
+    version: None,
+    about: "",
+    long_about: None,
+    after_help: None,
+    parent: Some(&SHADOW_PARENT_ANC),
+    args: &SHADOW_CHILD_ARGS,
+    globals: &[],
+    commands: &[],
+    subcommand_required: false,
+};
+
+const HIDDEN_ONLY_GLOBALS: [Spec; 1] = [Spec {
+    short: None,
+    long: Some("secret"),
+    aliases: &[],
+    kind: ArgKind::Flag { env: None },
+    help: "",
+    heading: None,
+    global: true,
+    hidden: true,
+    allow_hyphen: false,
+}];
+
+const HIDDEN_ONLY_SPEC: AppSpec = AppSpec {
+    name: "clean",
+    version: None,
+    about: "",
+    long_about: None,
+    after_help: None,
+    parent: None,
+    args: &[],
+    globals: &HIDDEN_ONLY_GLOBALS,
+    commands: &[],
+    subcommand_required: false,
+};
+
+#[test]
+fn allow_hyphen_stops_at_dash_dash_raw_mode_distinct_and_help_edge_cases()
+    panics_only_if { ⊤ }
+{
+    let args: [&[u8]; 5] = [b"--pat", b"--", b"-after", b"--pat=--", b"done"];
+    let mut lex = Lexer::new(SliceStream::new(&args));
+    check(match lex.next_token() {
+        Ok(Some(Token::Long(n))) => bytes_eq(n, b"pat"),
+        _ => false,
+    });
+    check(lex.take_value_with(ValuePolicy::AllowHyphen).is_none());
+    check(match lex.next_token() {
+        Ok(Some(Token::Value(v))) => bytes_eq(v, b"-after"),
+        _ => false,
+    });
+    check(lex.in_dash_dash());
+
+    let att: [&[u8]; 1] = [b"--pat=--"];
+    let mut alex = Lexer::new(SliceStream::new(&att));
+    check(match alex.next_token() {
+        Ok(Some(Token::Long(n))) => bytes_eq(n, b"pat"),
+        _ => false,
+    });
+    check(match alex.take_value_with(ValuePolicy::AllowHyphen) {
+        Some(v) => bytes_eq(v, b"--"),
+        None => false,
+    });
+
+    let raw_args: [&[u8]; 2] = [b"cmd", b"--flag"];
+    let mut rlex = Lexer::new(SliceStream::new(&raw_args));
+    check(match rlex.next_token() {
+        Ok(Some(Token::Value(v))) => bytes_eq(v, b"cmd"),
+        _ => false,
+    });
+    rlex.enter_raw();
+    check(!rlex.in_dash_dash());
+    check(match rlex.next_token() {
+        Ok(Some(Token::Value(v))) => bytes_eq(v, b"--flag"),
+        _ => false,
+    });
+    check(!rlex.in_dash_dash());
+
+    let h_args: [&[u8]; 1] = [b"--help"];
+    let mut hlex = Lexer::new(SliceStream::new(&h_args));
+    check(match resolve_help_subcommand(&LEAF_SPEC, &mut hlex) {
+        Ok(sp) => bytes_eq(sp.name.as_bytes(), b"add"),
+        Err(_) => false,
+    });
+
+    let mut hsink = BufSink::new();
+    write_help(&SHADOW_CHILD_SPEC, &mut hsink);
+    let hout = hsink.as_bytes();
+    check(contains(hout, b"[env: CHILD_V]"));
+    check(contains(hout, b"[env: TARGET_ENV]"));
+    check(!contains(hout, b"Parent short verbose"));
+    check(!contains(hout, b"GLOBAL OPTIONS:"));
+
+    let mut usink = BufSink::new();
+    write_usage_line(&HIDDEN_ONLY_SPEC, &mut usink);
+    check(bytes_eq(usink.as_bytes(), b"clean"));
+}

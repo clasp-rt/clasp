@@ -1,0 +1,35 @@
+pub trait ArgStream<'a> {
+    fn next_arg(&mut self) -> Option<&'a [u8]>;
+}
+
+#[derive(Clone, Copy)]
+pub struct SliceStream<'a> {
+    items: &'a [&'a [u8]],
+    pos: usize,
+}
+
+impl<'a> SliceStream<'a> {
+    pub const fn new(items: &'a [&'a [u8]]) -> SliceStream<'a> {
+        SliceStream { items, pos: 0 }
+    }
+
+    pub fn remaining(&self) -> usize {
+        if self.pos < self.items.len() {
+            self.items.len() - self.pos
+        } else {
+            0
+        }
+    }
+}
+
+impl<'a> ArgStream<'a> for SliceStream<'a> {
+    fn next_arg(&mut self) -> Option<&'a [u8]> {
+        if self.pos < self.items.len() {
+            let item = self.items[self.pos];
+            self.pos += 1;
+            Some(item)
+        } else {
+            None
+        }
+    }
+}

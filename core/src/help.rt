@@ -1,0 +1,678 @@
+use crate::error::{Error, ErrorKind};
+use crate::lex::Lexer;
+use crate::parse::{any_alias_eq, bytes_eq};
+use crate::spec::{AncestorSpec, AppSpec, ArgKind, Spec};
+use crate::stream::ArgStream;
+
+pub trait ByteSink {
+    fn write_bytes(&mut self, bytes: &[u8]);
+
+    fn write_str(&mut self, text: &str) {
+        self.write_bytes(text.as_bytes());
+    }
+
+    fn write_byte(&mut self, byte: u8) {
+        let buf = [byte];
+        self.write_bytes(&buf);
+    }
+}
+
+fn has_short(specs: &[Spec], ch: u8) -> bool {
+    for i in 0..specs.len() {
+        if let Some(s) = specs[i].short_byte() {
+            if s == ch {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_short_in_chain(spec: &'static AppSpec, ch: u8) -> bool {
+    if has_short(spec.args, ch) || has_short(spec.globals, ch) {
+        return true;
+    }
+    let mut anc = spec.parent;
+    for _ in 0..16 {
+        let Some(node) = anc else {
+            break;
+        };
+        if has_short(node.globals, ch) {
+            return true;
+        }
+        anc = node.parent;
+    }
+    false
+}
+
+fn has_options(specs: &[Spec]) -> bool {
+    for i in 0..specs.len() {
+        if specs[i].hidden {
+            continue;
+        }
+        match specs[i].kind {
+            ArgKind::Pos { .. } => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
+fn has_visible_options_in_chain(spec: &'static AppSpec) -> bool {
+    if has_options(spec.args) || has_options(spec.globals) {
+        return true;
+    }
+    let mut anc = spec.parent;
+    for _ in 0..16 {
+        let Some(node) = anc else {
+            break;
+        };
+        if has_options(node.globals) {
+            return true;
+        }
+        anc = node.parent;
+    }
+    false
+}
+
+fn specs_shadow(specs: &[Spec], candidate: &Spec) -> bool {
+    for i in 0..specs.len() {
+        if let Some(clg) = candidate.long {
+            if let Some(slg) = specs[i].long {
+                if bytes_eq(slg.as_bytes(), clg.as_bytes()) {
+                    return true;
+                }
+            }
+        } else if let Some(csh) = candidate.short_byte() {
+            if specs[i].short_byte() == Some(csh) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_global_shadowed_at(spec: &'static AppSpec, depth: usize, candidate: &Spec) -> bool {
+    if specs_shadow(spec.args, candidate) || specs_shadow(spec.globals, candidate) {
+        return true;
+    }
+    let mut anc = spec.parent;
+    for d in 0..16 {
+        if d >= depth {
+            break;
+        }
+        let Some(node) = anc else {
+            break;
+        };
+        if specs_shadow(node.globals, candidate) {
+            return true;
+        }
+        anc = node.parent;
+    }
+    false
+}
+
+fn has_positionals(specs: &[Spec]) -> bool {
+    for i in 0..specs.len() {
+        if specs[i].hidden {
+            continue;
+        }
+        match specs[i].kind {
+            ArgKind::Pos { .. } => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn has_visible_commands(spec: &'static AppSpec) -> bool {
+    for i in 0..spec.commands.len() {
+        if !spec.commands[i].hidden {
+            return true;
+        }
+    }
+    false
+}
+
+fn write_chain<W: ByteSink>(spec: &'static AppSpec, out: &mut W) {
+    let mut stack: [Option<&'static str>; 16] = [None; 16];
+    let mut depth: usize = 0;
+    let mut cur: Option<&'static AncestorSpec> = spec.parent;
+    for _ in 0..16 {
+        let Some(node) = cur else {
+            break;
+        };
+        if depth < 16 {
+            stack[depth] = Some(node.name);
+            depth += 1;
+        }
+        cur = node.parent;
+    }
+    for i in 0..depth {
+        if depth > 0 && i < depth {
+            let idx = depth - 1 - i;
+            if idx < 16 {
+                if let Some(name) = stack[idx] {
+                    out.write_str(name);
+                    out.write_byte(b' ');
+                }
+            }
+        }
+    }
+    out.write_str(spec.name);
+}
+
+pub fn write_usage_line<W: ByteSink>(spec: &'static AppSpec, out: &mut W) {
+    write_chain(spec, out);
+    if has_visible_options_in_chain(spec) {
+        out.write_str(" [OPTIONS]");
+    }
+    for i in 0..spec.args.len() {
+        if spec.args[i].hidden {
+            continue;
+        }
+        match spec.args[i].kind {
+            ArgKind::Pos {
+                value_name,
+                required,
+                variadic,
+                last,
+                ..
+            } => {
+                if last {
+                    continue;
+                }
+                out.write_byte(b' ');
+                if required {
+                    out.write_byte(b'<');
+                    out.write_str(value_name);
+                    if variadic {
+                        out.write_str("...");
+                    }
+                    out.write_byte(b'>');
+                } else {
+                    out.write_byte(b'[');
+                    out.write_str(value_name);
+                    if variadic {
+                        out.write_str("...");
+                    }
+                    out.write_byte(b']');
+                }
+            }
+            _ => {}
+        }
+    }
+    for i in 0..spec.args.len() {
+        if spec.args[i].hidden {
+            continue;
+        }
+        match spec.args[i].kind {
+            ArgKind::Pos {
+                value_name,
+                required,
+                variadic,
+                last,
+                ..
+            } => {
+                if !last {
+                    continue;
+                }
+                if required {
+                    out.write_str(" -- <");
+                    out.write_str(value_name);
+                    if variadic {
+                        out.write_str("...");
+                    }
+                    out.write_byte(b'>');
+                } else {
+                    out.write_str(" [-- <");
+                    out.write_str(value_name);
+                    if variadic {
+                        out.write_str("...");
+                    }
+                    out.write_str(">]");
+                }
+            }
+            _ => {}
+        }
+    }
+    if has_visible_commands(spec) {
+        if spec.subcommand_required {
+            out.write_str(" <COMMAND>");
+        } else {
+            out.write_str(" [COMMAND]");
+        }
+    }
+}
+
+fn write_possible_values<W: ByteSink>(vals: &[&str], out: &mut W) {
+    if vals.len() == 0 {
+        return;
+    }
+    out.write_str(" [possible values: ");
+    for i in 0..vals.len() {
+        if i > 0 {
+            out.write_str(", ");
+        }
+        out.write_str(vals[i]);
+    }
+    out.write_byte(b']');
+}
+
+fn write_aliases<W: ByteSink>(aliases: &[&str], out: &mut W) {
+    if aliases.len() == 0 {
+        return;
+    }
+    out.write_str(" [aliases: ");
+    for i in 0..aliases.len() {
+        if i > 0 {
+            out.write_str(", ");
+        }
+        out.write_str(aliases[i]);
+    }
+    out.write_byte(b']');
+}
+
+fn write_spec_line<W: ByteSink>(s: &Spec, out: &mut W) {
+    if s.hidden {
+        return;
+    }
+    out.write_str("  ");
+    match s.kind {
+        ArgKind::Pos {
+            value_name,
+            env,
+            required,
+            variadic,
+            possible_values,
+            ..
+        } => {
+            if required {
+                out.write_byte(b'<');
+                out.write_str(value_name);
+                if variadic {
+                    out.write_str("...");
+                }
+                out.write_byte(b'>');
+            } else {
+                out.write_byte(b'[');
+                out.write_str(value_name);
+                if variadic {
+                    out.write_str("...");
+                }
+                out.write_byte(b']');
+            }
+            if let Some(var) = env {
+                out.write_str(" [env: ");
+                out.write_str(var);
+                out.write_byte(b']');
+            }
+            write_possible_values(possible_values, out);
+        }
+        ArgKind::Flag { env } => {
+            if let Some(sh) = s.short {
+                out.write_byte(b'-');
+                out.write_str(sh);
+                if s.long.is_some() {
+                    out.write_str(", ");
+                }
+            }
+            if let Some(lg) = s.long {
+                out.write_str("--");
+                out.write_str(lg);
+            }
+            if let Some(var) = env {
+                out.write_str(" [env: ");
+                out.write_str(var);
+                out.write_byte(b']');
+            }
+            write_aliases(s.aliases, out);
+        }
+        ArgKind::Count => {
+            if let Some(sh) = s.short {
+                out.write_byte(b'-');
+                out.write_str(sh);
+                if s.long.is_some() {
+                    out.write_str(", ");
+                }
+            }
+            if let Some(lg) = s.long {
+                out.write_str("--");
+                out.write_str(lg);
+            }
+            out.write_str("...");
+            write_aliases(s.aliases, out);
+        }
+        ArgKind::Toggle {
+            neg,
+            default_on,
+            env,
+        } => {
+            if let Some(sh) = s.short {
+                out.write_byte(b'-');
+                out.write_str(sh);
+                out.write_str(", ");
+            }
+            if let Some(lg) = s.long {
+                out.write_str("--");
+                out.write_str(lg);
+                out.write_str(" / --");
+                out.write_str(neg);
+            } else {
+                out.write_str("--");
+                out.write_str(neg);
+            }
+            if default_on {
+                out.write_str(" [default: true]");
+            } else {
+                out.write_str(" [default: false]");
+            }
+            if let Some(var) = env {
+                out.write_str(" [env: ");
+                out.write_str(var);
+                out.write_byte(b']');
+            }
+            write_aliases(s.aliases, out);
+        }
+        ArgKind::Opt {
+            value_name,
+            default_text,
+            env,
+            required: _,
+            multi,
+            possible_values,
+            default_missing,
+            require_equals,
+            ..
+        } => {
+            if let Some(sh) = s.short {
+                out.write_byte(b'-');
+                out.write_str(sh);
+                if s.long.is_some() {
+                    out.write_str(", ");
+                }
+            }
+            if let Some(lg) = s.long {
+                out.write_str("--");
+                out.write_str(lg);
+            }
+            if default_missing.is_some() {
+                if require_equals {
+                    out.write_str("[=<");
+                    out.write_str(value_name);
+                    out.write_str(">]");
+                } else {
+                    out.write_str(" [<");
+                    out.write_str(value_name);
+                    out.write_str(">]");
+                }
+            } else if require_equals {
+                out.write_str("=<");
+                out.write_str(value_name);
+                out.write_byte(b'>');
+            } else {
+                out.write_str(" <");
+                out.write_str(value_name);
+                out.write_byte(b'>');
+            }
+            if multi {
+                out.write_str("...");
+            }
+            if let Some(def) = default_text {
+                out.write_str(" [default: ");
+                out.write_str(def);
+                out.write_byte(b']');
+            }
+            if let Some(var) = env {
+                out.write_str(" [env: ");
+                out.write_str(var);
+                out.write_byte(b']');
+            }
+            write_possible_values(possible_values, out);
+            write_aliases(s.aliases, out);
+        }
+    }
+    if s.help.len() > 0 {
+        out.write_str("\n      ");
+        out.write_str(s.help);
+    }
+    out.write_byte(b'\n');
+}
+
+pub fn write_help<W: ByteSink>(spec: &'static AppSpec, out: &mut W) {
+    let about_text = match spec.long_about {
+        Some(long) => long,
+        None => spec.about,
+    };
+    if about_text.len() > 0 {
+        out.write_str(about_text);
+        out.write_str("\n\n");
+    }
+
+    out.write_str("USAGE:\n  ");
+    write_usage_line(spec, out);
+    out.write_byte(b'\n');
+
+    if has_positionals(spec.args) {
+        out.write_str("\nARGS:\n");
+        for i in 0..spec.args.len() {
+            match spec.args[i].kind {
+                ArgKind::Pos { .. } => write_spec_line(&spec.args[i], out),
+                _ => {}
+            }
+        }
+    }
+
+    out.write_str("\nOPTIONS:\n");
+    for i in 0..spec.args.len() {
+        match spec.args[i].kind {
+            ArgKind::Pos { .. } => {}
+            _ => write_spec_line(&spec.args[i], out),
+        }
+    }
+    for i in 0..spec.globals.len() {
+        write_spec_line(&spec.globals[i], out);
+    }
+    if has_short_in_chain(spec, b'h') {
+        out.write_str("  --help\n      Print help\n");
+    } else {
+        out.write_str("  -h, --help\n      Print help\n");
+    }
+    if spec.version.is_some() {
+        if has_short_in_chain(spec, b'V') {
+            out.write_str("  --version\n      Print version\n");
+        } else {
+            out.write_str("  -V, --version\n      Print version\n");
+        }
+    }
+
+    let mut has_inherited = false;
+    let mut anc = spec.parent;
+    for depth in 0..16 {
+        let Some(node) = anc else {
+            break;
+        };
+        if node.globals.len() > 0 {
+            for i in 0..node.globals.len() {
+                if !node.globals[i].hidden
+                    && !is_global_shadowed_at(spec, depth, &node.globals[i])
+                {
+                    if !has_inherited {
+                        out.write_str("\nGLOBAL OPTIONS:\n");
+                        has_inherited = true;
+                    }
+                    write_spec_line(&node.globals[i], out);
+                }
+            }
+        }
+        anc = node.parent;
+    }
+
+    if has_visible_commands(spec) {
+        out.write_str("\nCOMMANDS:\n");
+        for i in 0..spec.commands.len() {
+            if spec.commands[i].hidden {
+                continue;
+            }
+            out.write_str("  ");
+            out.write_str(spec.commands[i].name);
+            write_aliases(spec.commands[i].aliases, out);
+            if spec.commands[i].help.len() > 0 {
+                out.write_str("\n      ");
+                out.write_str(spec.commands[i].help);
+            }
+            out.write_byte(b'\n');
+        }
+    }
+
+    if let Some(after) = spec.after_help {
+        if after.len() > 0 {
+            out.write_byte(b'\n');
+            out.write_str(after);
+            out.write_byte(b'\n');
+        }
+    }
+}
+
+pub fn resolve_help_subcommand<'a, S: ArgStream<'a> + Drop>(
+    spec: &'static AppSpec,
+    lex: &mut Lexer<'a, S>,
+) -> Result<&'static AppSpec, Error<'a>> {
+    let mut cur = spec;
+    for _ in 0..16 {
+        let Some(arg) = lex.take_raw_arg() else {
+            return Ok(cur);
+        };
+        if bytes_eq(arg, b"--help") || bytes_eq(arg, b"-h") {
+            return Ok(cur);
+        }
+        let mut found: Option<&'static AppSpec> = None;
+        for i in 0..cur.commands.len() {
+            if bytes_eq(arg, cur.commands[i].name.as_bytes())
+                || any_alias_eq(cur.commands[i].aliases, arg)
+            {
+                found = Some(cur.commands[i].spec);
+                break;
+            }
+        }
+        match found {
+            Some(next) => cur = next,
+            None => {
+                return Err(Error::new(ErrorKind::UnknownCommand, arg, "", cur));
+            }
+        }
+    }
+    Ok(cur)
+}
+
+pub fn write_version<W: ByteSink>(name: &str, version: &str, out: &mut W) {
+    out.write_str(name);
+    out.write_byte(b' ');
+    out.write_str(version);
+    out.write_byte(b'\n');
+}
+
+pub fn write_error<W: ByteSink>(err: &Error<'_>, out: &mut W) {
+    write_error_with_hint(err, None, out);
+}
+
+pub fn write_error_with_hint<W: ByteSink>(err: &Error<'_>, hint: Option<&str>, out: &mut W) {
+    out.write_str("error: ");
+    match err.kind {
+        ErrorKind::UnknownFlag => {
+            out.write_str("unknown flag: ");
+            if let Some(ch) = err.short {
+                out.write_byte(b'-');
+                out.write_byte(ch);
+            } else {
+                out.write_str("--");
+                out.write_bytes(err.target);
+            }
+        }
+        ErrorKind::UnknownCommand => {
+            out.write_str("unknown command: ");
+            out.write_bytes(err.target);
+        }
+        ErrorKind::MissingValue => {
+            out.write_str("missing value for: ");
+            out.write_bytes(err.target);
+        }
+        ErrorKind::UnexpectedValue => {
+            out.write_str("unexpected value: ");
+            out.write_bytes(err.target);
+        }
+        ErrorKind::MissingRequired => {
+            out.write_str("missing required argument: ");
+            out.write_bytes(err.target);
+        }
+        ErrorKind::InvalidValue => {
+            out.write_str("invalid value for ");
+            out.write_bytes(err.target);
+            if err.detail.len() > 0 {
+                out.write_str(": ");
+                out.write_str(err.detail);
+            }
+        }
+        ErrorKind::UnexpectedPositional => {
+            out.write_str("unexpected argument: ");
+            out.write_bytes(err.target);
+        }
+        ErrorKind::MissingCommand => {
+            out.write_str("missing subcommand");
+        }
+        ErrorKind::Conflict => {
+            out.write_str("conflicting arguments: ");
+            out.write_str(err.detail);
+        }
+        ErrorKind::Needs => {
+            out.write_str("missing required dependency: ");
+            out.write_str(err.detail);
+        }
+        ErrorKind::OneOf => {
+            out.write_str("expected exactly one of: ");
+            out.write_str(err.detail);
+        }
+        ErrorKind::AnyOf => {
+            out.write_str("expected at least one of: ");
+            out.write_str(err.detail);
+        }
+        ErrorKind::DuplicateArg => {
+            out.write_str("the argument '");
+            out.write_bytes(err.target);
+            out.write_str("' cannot be used multiple times");
+        }
+        ErrorKind::RequiresEquals => {
+            out.write_str("equal sign is needed when assigning values to '");
+            out.write_bytes(err.target);
+            out.write_byte(b'\'');
+        }
+        ErrorKind::TooFewValues => {
+            out.write_str("not enough values for '");
+            out.write_bytes(err.target);
+            out.write_byte(b'\'');
+            if err.detail.len() > 0 {
+                out.write_str(": ");
+                out.write_str(err.detail);
+            }
+        }
+        ErrorKind::TooManyValues => {
+            out.write_str("too many values for '");
+            out.write_bytes(err.target);
+            out.write_byte(b'\'');
+            if err.detail.len() > 0 {
+                out.write_str(": ");
+                out.write_str(err.detail);
+            }
+        }
+    }
+    if let Some(suggestion) = hint {
+        out.write_str("\n  tip: did you mean '");
+        out.write_str(suggestion);
+        out.write_str("'?");
+    }
+    if err.spec.name.len() > 0 {
+        out.write_str("\n\nUsage: ");
+        write_usage_line(err.spec, out);
+    }
+    out.write_str("\n\nFor more information, try '--help'.\n");
+}

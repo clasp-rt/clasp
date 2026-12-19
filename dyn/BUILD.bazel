@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "clasp_dyn",
+    const_eval = True,
+    deps = [
+        "//complete:clasp_complete",
+        "//core:clasp_core",
+        "//fmt:clasp_fmt",
+        "//std:clasp",
+        "//suggest:clasp_suggest",
+        "@rattle//library/std",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "clasp_dyn_test",
+    size = "small",
+    crate = ":clasp_dyn",
+)

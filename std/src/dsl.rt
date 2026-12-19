@@ -1,0 +1,2540 @@
+#[macro_export]
+macro_rules! clasp_enum {
+    (@join $first:literal $(, $rest:literal)*) => {
+        concat!("expected one of: ", $first $(, ", ", $rest)*)
+    };
+    (
+        $vis:vis enum $Name:ident {
+            $($Variant:ident ($lit:literal) $help:literal),+ $(,)?
+        }
+    ) => {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        $vis enum $Name {
+            $($Variant),+
+        }
+
+        impl $Name {
+            pub const VARIANTS: &'static [(&'static str, &'static str)] = &[
+                $(($lit, $help)),+
+            ];
+
+            pub const VALUES: &'static [&'static str] = &[
+                $($lit),+
+            ];
+
+            pub fn as_str(&self) -> &'static str {
+                match self {
+                    $($Name::$Variant => $lit,)+
+                }
+            }
+        }
+
+        impl<'a> $crate::FromBytes<'a> for $Name {
+            fn from_bytes(raw: &'a [u8]) -> Option<$Name> {
+                $(
+                    if $crate::bytes_eq(raw, $lit.as_bytes()) {
+                        return Some($Name::$Variant);
+                    }
+                )+
+                None
+            }
+
+            fn possible_values() -> &'static [&'static str] {
+                $Name::VALUES
+            }
+
+            fn expected_hint() -> &'static str {
+                $crate::clasp_enum!(@join $($lit),+)
+            }
+        }
+    };
+}
+
+#[macro_export]
+macro_rules! clasp {
+    ($vis:vis app $Name:ident ($bin:literal $($meta_tail:tt)*) { $($body:tt)* }) => {
+        $crate::clasp!(
+            @eat_app_meta
+            vis = [$vis]
+            name = [$Name]
+            bin = [$bin]
+            ver = [None]
+            about = [""]
+            long_about = [None]
+            after_help = [None]
+            app_ovr = [false]
+            parent = [None]
+            role = [root]
+            meta_rest = [$($meta_tail)*]
+            body = [$($body)*]
+        );
+    };
+
+    (
+        @eat_app_meta
+        vis = [$vis:vis]
+        name = [$Name:ident]
+        bin = [$bin:literal]
+        ver = [$ver:expr]
+        about = [$about:literal]
+        long_about = [$la:expr]
+        after_help = [$ah:expr]
+        app_ovr = [$ovr:expr]
+        parent = [$parent:expr]
+        role = [$role:ident]
+        meta_rest = [, version = $v:literal $($rest:tt)*]
+        body = [$($body:tt)*]
+    ) => {
+        $crate::clasp!(
+            @eat_app_meta
+            vis = [$vis] name = [$Name] bin = [$bin]
+            ver = [Some($v)] about = [$about] long_about = [$la] after_help = [$ah] app_ovr = [$ovr]
+            parent = [$parent] role = [$role] meta_rest = [$($rest)*] body = [$($body)*]
+        );
+    };
+    (
+        @eat_app_meta
+        vis = [$vis:vis]
+        name = [$Name:ident]
+        bin = [$bin:literal]
+        ver = [$ver:expr]
+        about = [$about:literal]
+        long_about = [$la:expr]
+        after_help = [$ah:expr]
+        app_ovr = [$ovr:expr]
+        parent = [$parent:expr]
+        role = [$role:ident]
+        meta_rest = [, about = $ab:literal $($rest:tt)*]
+        body = [$($body:tt)*]
+    ) => {
+        $crate::clasp!(
+            @eat_app_meta
+            vis = [$vis] name = [$Name] bin = [$bin]
+            ver = [$ver] about = [$ab] long_about = [$la] after_help = [$ah] app_ovr = [$ovr]
+            parent = [$parent] role = [$role] meta_rest = [$($rest)*] body = [$($body)*]
+        );
+    };
+    (
+        @eat_app_meta
+        vis = [$vis:vis]
+        name = [$Name:ident]
+        bin = [$bin:literal]
+        ver = [$ver:expr]
+        about = [$about:literal]
+        long_about = [$la:expr]
+        after_help = [$ah:expr]
+        app_ovr = [$ovr:expr]
+        parent = [$parent:expr]
+        role = [$role:ident]
+        meta_rest = [, long_about = $new_la:literal $($rest:tt)*]
+        body = [$($body:tt)*]
+    ) => {
+        $crate::clasp!(
+            @eat_app_meta
+            vis = [$vis] name = [$Name] bin = [$bin]
+            ver = [$ver] about = [$about] long_about = [Some($new_la)] after_help = [$ah] app_ovr = [$ovr]
+            parent = [$parent] role = [$role] meta_rest = [$($rest)*] body = [$($body)*]
+        );
+    };
+    (
+        @eat_app_meta
+        vis = [$vis:vis]
+        name = [$Name:ident]
+        bin = [$bin:literal]
+        ver = [$ver:expr]
+        about = [$about:literal]
+        long_about = [$la:expr]
+        after_help = [$ah:expr]
+        app_ovr = [$ovr:expr]
+        parent = [$parent:expr]
+        role = [$role:ident]
+        meta_rest = [, after_help = $new_ah:literal $($rest:tt)*]
+        body = [$($body:tt)*]
+    ) => {
+        $crate::clasp!(
+            @eat_app_meta
+            vis = [$vis] name = [$Name] bin = [$bin]
+            ver = [$ver] about = [$about] long_about = [$la] after_help = [Some($new_ah)] app_ovr = [$ovr]
+            parent = [$parent] role = [$role] meta_rest = [$($rest)*] body = [$($body)*]
+        );
+    };
+    (
+        @eat_app_meta
+        vis = [$vis:vis]
+        name = [$Name:ident]
+        bin = [$bin:literal]
+        ver = [$ver:expr]
+        about = [$about:literal]
+        long_about = [$la:expr]
+        after_help = [$ah:expr]
+        app_ovr = [$ovr:expr]
+        parent = [$parent:expr]
+        role = [$role:ident]
+        meta_rest = [, args_override_self $($rest:tt)*]
+        body = [$($body:tt)*]
+    ) => {
+        $crate::clasp!(
+            @eat_app_meta
+            vis = [$vis] name = [$Name] bin = [$bin]
+            ver = [$ver] about = [$about] long_about = [$la] after_help = [$ah] app_ovr = [true]
+            parent = [$parent] role = [$role] meta_rest = [$($rest)*] body = [$($body)*]
+        );
+    };
+    (
+        @eat_app_meta
+        vis = [$vis:vis]
+        name = [$Name:ident]
+        bin = [$bin:literal]
+        ver = [$ver:expr]
+        about = [$about:literal]
+        long_about = [$la:expr]
+        after_help = [$ah:expr]
+        app_ovr = [$ovr:expr]
+        parent = [$parent:expr]
+        role = [$role:ident]
+        meta_rest = []
+        body = [$($body:tt)*]
+    ) => {
+        $crate::clasp!(
+            @parse
+            meta = [$vis, $Name, $bin, $ver, $about, $la, $ah, $ovr, $parent, $role]
+            locals = []
+            globals = []
+            sfields = []
+            gfields = []
+            ginits = []
+            gnames = []
+            assigns = []
+            rules = []
+            sub = []
+            rest = [$($body)*]
+        );
+    };
+
+    (@flag_short - $sh:ident , -- $h:ident $(-$r:ident)*) => { Some(stringify!($sh)) };
+    (@flag_short - $sh:ident) => { Some(stringify!($sh)) };
+    (@flag_short -- $h:ident $(-$r:ident)*) => { None };
+
+    (@flag_long - $sh:ident , -- $h:ident $(-$r:ident)*) => { Some(concat!(stringify!($h) $(, "-", stringify!($r))*)) };
+    (@flag_long -- $h:ident $(-$r:ident)*) => { Some(concat!(stringify!($h) $(, "-", stringify!($r))*)) };
+    (@flag_long - $sh:ident) => { None };
+
+    (@toggle_short - $sh:ident , -- $ph:ident $(-$pr:ident)* / -- $nh:ident $(-$nr:ident)*) => { Some(stringify!($sh)) };
+    (@toggle_short -- $ph:ident $(-$pr:ident)* / -- $nh:ident $(-$nr:ident)*) => { None };
+
+    (@toggle_pos - $sh:ident , -- $ph:ident $(-$pr:ident)* / -- $nh:ident $(-$nr:ident)*) => { concat!(stringify!($ph) $(, "-", stringify!($pr))*) };
+    (@toggle_pos -- $ph:ident $(-$pr:ident)* / -- $nh:ident $(-$nr:ident)*) => { concat!(stringify!($ph) $(, "-", stringify!($pr))*) };
+
+    (@toggle_neg - $sh:ident , -- $ph:ident $(-$pr:ident)* / -- $nh:ident $(-$nr:ident)*) => { concat!(stringify!($nh) $(, "-", stringify!($nr))*) };
+    (@toggle_neg -- $ph:ident $(-$pr:ident)* / -- $nh:ident $(-$nr:ident)*) => { concat!(stringify!($nh) $(, "-", stringify!($nr))*) };
+
+    (
+        @eat_mods
+        cb = [$($cb:tt)*]
+        mods = [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:tt, hyphen = $hyp:tt, overrides = $ovr:tt, req_eq = $req:tt, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt]
+        rest = [, env = $e:literal $($rest:tt)*]
+    ) => {
+        $crate::clasp!(
+            @eat_mods
+            cb = [$($cb)*]
+            mods = [env = (env $e), delim = $delim, aliases = [$($al),*], vname = $vn, heading = $hd, hidden = $hid, hyphen = $hyp, overrides = $ovr, req_eq = $req, def_miss = $dm, def_disp = $dd, choices = $ch, pos_mode = $pm]
+            rest = [$($rest)*]
+        );
+    };
+    (
+        @eat_mods
+        cb = [$($cb:tt)*]
+        mods = [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:tt, hyphen = $hyp:tt, overrides = $ovr:tt, req_eq = $req:tt, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt]
+        rest = [, delim = $d:literal $($rest:tt)*]
+    ) => {
+        $crate::clasp!(
+            @eat_mods
+            cb = [$($cb)*]
+            mods = [env = $env, delim = (delim $d), aliases = [$($al),*], vname = $vn, heading = $hd, hidden = $hid, hyphen = $hyp, overrides = $ovr, req_eq = $req, def_miss = $dm, def_disp = $dd, choices = $ch, pos_mode = $pm]
+            rest = [$($rest)*]
+        );
+    };
+    (
+        @eat_mods
+        cb = [$($cb:tt)*]
+        mods = [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:tt, hyphen = $hyp:tt, overrides = $ovr:tt, req_eq = $req:tt, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt]
+        rest = [, alias = $a:literal $($rest:tt)*]
+    ) => {
+        $crate::clasp!(
+            @eat_mods
+            cb = [$($cb)*]
+            mods = [env = $env, delim = $delim, aliases = [$($al,)* $a], vname = $vn, heading = $hd, hidden = $hid, hyphen = $hyp, overrides = $ovr, req_eq = $req, def_miss = $dm, def_disp = $dd, choices = $ch, pos_mode = $pm]
+            rest = [$($rest)*]
+        );
+    };
+    (
+        @eat_mods
+        cb = [$($cb:tt)*]
+        mods = [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:tt, hyphen = $hyp:tt, overrides = $ovr:tt, req_eq = $req:tt, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt]
+        rest = [, value_name = $v:literal $($rest:tt)*]
+    ) => {
+        $crate::clasp!(
+            @eat_mods
+            cb = [$($cb)*]
+            mods = [env = $env, delim = $delim, aliases = [$($al),*], vname = (some $v), heading = $hd, hidden = $hid, hyphen = $hyp, overrides = $ovr, req_eq = $req, def_miss = $dm, def_disp = $dd, choices = $ch, pos_mode = $pm]
+            rest = [$($rest)*]
+        );
+    };
+    (
+        @eat_mods
+        cb = [$($cb:tt)*]
+        mods = [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:tt, hyphen = $hyp:tt, overrides = $ovr:tt, req_eq = $req:tt, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt]
+        rest = [, heading = $h:literal $($rest:tt)*]
+    ) => {
+        $crate::clasp!(
+            @eat_mods
+            cb = [$($cb)*]
+            mods = [env = $env, delim = $delim, aliases = [$($al),*], vname = $vn, heading = (some $h), hidden = $hid, hyphen = $hyp, overrides = $ovr, req_eq = $req, def_miss = $dm, def_disp = $dd, choices = $ch, pos_mode = $pm]
+            rest = [$($rest)*]
+        );
+    };
+    (
+        @eat_mods
+        cb = [$($cb:tt)*]
+        mods = [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:tt, hyphen = $hyp:tt, overrides = $ovr:tt, req_eq = $req:tt, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt]
+        rest = [, hidden $($rest:tt)*]
+    ) => {
+        $crate::clasp!(
+            @eat_mods
+            cb = [$($cb)*]
+            mods = [env = $env, delim = $delim, aliases = [$($al),*], vname = $vn, heading = $hd, hidden = true, hyphen = $hyp, overrides = $ovr, req_eq = $req, def_miss = $dm, def_disp = $dd, choices = $ch, pos_mode = $pm]
+            rest = [$($rest)*]
+        );
+    };
+    (
+        @eat_mods
+        cb = [$($cb:tt)*]
+        mods = [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:tt, hyphen = $hyp:tt, overrides = $ovr:tt, req_eq = $req:tt, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt]
+        rest = [, allow_hyphen $($rest:tt)*]
+    ) => {
+        $crate::clasp!(
+            @eat_mods
+            cb = [$($cb)*]
+            mods = [env = $env, delim = $delim, aliases = [$($al),*], vname = $vn, heading = $hd, hidden = $hid, hyphen = true, overrides = $ovr, req_eq = $req, def_miss = $dm, def_disp = $dd, choices = $ch, pos_mode = $pm]
+            rest = [$($rest)*]
+        );
+    };
+    (
+        @eat_mods
+        cb = [$($cb:tt)*]
+        mods = [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:tt, hyphen = $hyp:tt, overrides = $ovr:tt, req_eq = $req:tt, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt]
+        rest = [, overrides $($rest:tt)*]
+    ) => {
+        $crate::clasp!(
+            @eat_mods
+            cb = [$($cb)*]
+            mods = [env = $env, delim = $delim, aliases = [$($al),*], vname = $vn, heading = $hd, hidden = $hid, hyphen = $hyp, overrides = true, req_eq = $req, def_miss = $dm, def_disp = $dd, choices = $ch, pos_mode = $pm]
+            rest = [$($rest)*]
+        );
+    };
+    (
+        @eat_mods
+        cb = [$($cb:tt)*]
+        mods = [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:tt, hyphen = $hyp:tt, overrides = $ovr:tt, req_eq = $req:tt, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt]
+        rest = [, require_equals $($rest:tt)*]
+    ) => {
+        $crate::clasp!(
+            @eat_mods
+            cb = [$($cb)*]
+            mods = [env = $env, delim = $delim, aliases = [$($al),*], vname = $vn, heading = $hd, hidden = $hid, hyphen = $hyp, overrides = $ovr, req_eq = true, def_miss = $dm, def_disp = $dd, choices = $ch, pos_mode = $pm]
+            rest = [$($rest)*]
+        );
+    };
+    (
+        @eat_mods
+        cb = [$($cb:tt)*]
+        mods = [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:tt, hyphen = $hyp:tt, overrides = $ovr:tt, req_eq = $req:tt, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt]
+        rest = [, default_missing = $e:expr , $($rest:tt)*]
+    ) => {
+        $crate::clasp!(
+            @eat_mods
+            cb = [$($cb)*]
+            mods = [env = $env, delim = $delim, aliases = [$($al),*], vname = $vn, heading = $hd, hidden = $hid, hyphen = $hyp, overrides = $ovr, req_eq = $req, def_miss = (some $e), def_disp = $dd, choices = $ch, pos_mode = $pm]
+            rest = [, $($rest)*]
+        );
+    };
+    (
+        @eat_mods
+        cb = [$($cb:tt)*]
+        mods = [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:tt, hyphen = $hyp:tt, overrides = $ovr:tt, req_eq = $req:tt, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt]
+        rest = [, default_missing = $e:expr $help:literal ; $($rest:tt)*]
+    ) => {
+        $crate::clasp!(
+            @eat_mods
+            cb = [$($cb)*]
+            mods = [env = $env, delim = $delim, aliases = [$($al),*], vname = $vn, heading = $hd, hidden = $hid, hyphen = $hyp, overrides = $ovr, req_eq = $req, def_miss = (some $e), def_disp = $dd, choices = $ch, pos_mode = $pm]
+            rest = [$help ; $($rest)*]
+        );
+    };
+    (
+        @eat_mods
+        cb = [$($cb:tt)*]
+        mods = [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:tt, hyphen = $hyp:tt, overrides = $ovr:tt, req_eq = $req:tt, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt]
+        rest = [, default_display = $d:literal $($rest:tt)*]
+    ) => {
+        $crate::clasp!(
+            @eat_mods
+            cb = [$($cb)*]
+            mods = [env = $env, delim = $delim, aliases = [$($al),*], vname = $vn, heading = $hd, hidden = $hid, hyphen = $hyp, overrides = $ovr, req_eq = $req, def_miss = $dm, def_disp = (some $d), choices = $ch, pos_mode = $pm]
+            rest = [$($rest)*]
+        );
+    };
+    (
+        @eat_mods
+        cb = [$($cb:tt)*]
+        mods = [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:tt, hyphen = $hyp:tt, overrides = $ovr:tt, req_eq = $req:tt, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt]
+        rest = [, choices = $c:expr , $($rest:tt)*]
+    ) => {
+        $crate::clasp!(
+            @eat_mods
+            cb = [$($cb)*]
+            mods = [env = $env, delim = $delim, aliases = [$($al),*], vname = $vn, heading = $hd, hidden = $hid, hyphen = $hyp, overrides = $ovr, req_eq = $req, def_miss = $dm, def_disp = $dd, choices = (some $c), pos_mode = $pm]
+            rest = [, $($rest)*]
+        );
+    };
+    (
+        @eat_mods
+        cb = [$($cb:tt)*]
+        mods = [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:tt, hyphen = $hyp:tt, overrides = $ovr:tt, req_eq = $req:tt, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt]
+        rest = [, choices = $c:expr $help:literal ; $($rest:tt)*]
+    ) => {
+        $crate::clasp!(
+            @eat_mods
+            cb = [$($cb)*]
+            mods = [env = $env, delim = $delim, aliases = [$($al),*], vname = $vn, heading = $hd, hidden = $hid, hyphen = $hyp, overrides = $ovr, req_eq = $req, def_miss = $dm, def_disp = $dd, choices = (some $c), pos_mode = $pm]
+            rest = [$help ; $($rest)*]
+        );
+    };
+    (
+        @eat_mods
+        cb = [$($cb:tt)*]
+        mods = [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:tt, hyphen = $hyp:tt, overrides = $ovr:tt, req_eq = $req:tt, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt]
+        rest = [, trailing $($rest:tt)*]
+    ) => {
+        $crate::clasp!(
+            @eat_mods
+            cb = [$($cb)*]
+            mods = [env = $env, delim = $delim, aliases = [$($al),*], vname = $vn, heading = $hd, hidden = $hid, hyphen = $hyp, overrides = $ovr, req_eq = $req, def_miss = $dm, def_disp = $dd, choices = $ch, pos_mode = (trailing)]
+            rest = [$($rest)*]
+        );
+    };
+    (
+        @eat_mods
+        cb = [$($cb:tt)*]
+        mods = [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:tt, hyphen = $hyp:tt, overrides = $ovr:tt, req_eq = $req:tt, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt]
+        rest = [, last $($rest:tt)*]
+    ) => {
+        $crate::clasp!(
+            @eat_mods
+            cb = [$($cb)*]
+            mods = [env = $env, delim = $delim, aliases = [$($al),*], vname = $vn, heading = $hd, hidden = $hid, hyphen = $hyp, overrides = $ovr, req_eq = $req, def_miss = $dm, def_disp = $dd, choices = $ch, pos_mode = (last)]
+            rest = [$($rest)*]
+        );
+    };
+    (
+        @eat_mods
+        cb = [$($cb:tt)*]
+        mods = $mods:tt
+        rest = [$help:literal ; $($rest:tt)*]
+    ) => {
+        $crate::clasp!(
+            @commit
+            $($cb)*
+            mods = $mods
+            help = $help
+            rest = [$($rest)*]
+        );
+    };
+
+    (
+        @commit
+        scope = local
+        item = ($tag:ident $($item:tt)*)
+        field = $field:ident
+        fty = $fty:ty
+        gslot = $gslot:ty
+        ginit = $ginit:expr
+        state = [
+            meta = [$vis:vis, $($mrest:tt)*]
+            locals = [$($loc:tt)*]
+            globals = [$($glob:tt)*]
+            sfields = [$($sf:tt)*]
+            gfields = [$($gf:tt)*]
+            ginits = [$($gi:tt)*]
+            gnames = [$($gn:tt)*]
+            assigns = [$($asg:tt)*]
+            rules = [$($rules:tt)*]
+            sub = [$($sub:tt)*]
+        ]
+        mods = $mods:tt
+        help = $help:literal
+        rest = [$($rest:tt)*]
+    ) => {
+        $crate::clasp!(
+            @parse
+            meta = [$vis, $($mrest)*]
+            locals = [$($loc)* ($tag $($item)* $mods $help)]
+            globals = [$($glob)*]
+            sfields = [$($sf)* $vis $field: $fty,]
+            gfields = [$($gf)*]
+            ginits = [$($gi)*]
+            gnames = [$($gn)*]
+            assigns = [$($asg)* $field: $field.into_val(),]
+            rules = [$($rules)*]
+            sub = [$($sub)*]
+            rest = [$($rest)*]
+        );
+    };
+
+    (
+        @commit
+        scope = global
+        item = ($tag:ident $($item:tt)*)
+        field = $field:ident
+        fty = $fty:ty
+        gslot = $gslot:ty
+        ginit = $ginit:expr
+        state = [
+            meta = [$vis:vis, $($mrest:tt)*]
+            locals = [$($loc:tt)*]
+            globals = [$($glob:tt)*]
+            sfields = [$($sf:tt)*]
+            gfields = [$($gf:tt)*]
+            ginits = [$($gi:tt)*]
+            gnames = [$($gn:tt)*]
+            assigns = [$($asg:tt)*]
+            rules = [$($rules:tt)*]
+            sub = [$($sub:tt)*]
+        ]
+        mods = $mods:tt
+        help = $help:literal
+        rest = [$($rest:tt)*]
+    ) => {
+        $crate::clasp!(
+            @parse
+            meta = [$vis, $($mrest)*]
+            locals = [$($loc)*]
+            globals = [$($glob)* ($tag $($item)* $mods $help)]
+            sfields = [$($sf)* $vis $field: $fty,]
+            gfields = [$($gf)* $field: $crate::Slot<$gslot>,]
+            ginits = [$($gi)* $field: $crate::Slot::new($ginit),]
+            gnames = [$($gn)* $field,]
+            assigns = [$($asg)* $field: $field.into_val(),]
+            rules = [$($rules)*]
+            sub = [$($sub)*]
+            rest = [$($rest)*]
+        );
+    };
+
+    (
+        @start_mods
+        $scope:ident ($($item:tt)*) $field:ident $fty:ty, $gslot:ty, $ginit:expr,
+        $state:tt
+        [$($tail:tt)*]
+    ) => {
+        $crate::clasp!(
+            @eat_mods
+            cb = [
+                scope = $scope
+                item = ($($item)*)
+                field = $field
+                fty = $fty
+                gslot = $gslot
+                ginit = $ginit
+                state = $state
+            ]
+            mods = [
+                env = (noenv),
+                delim = (nodelim),
+                aliases = [],
+                vname = (none),
+                heading = (none),
+                hidden = false,
+                hyphen = false,
+                overrides = false,
+                req_eq = false,
+                def_miss = (none),
+                def_disp = (none),
+                choices = (none),
+                pos_mode = (normal)
+            ]
+            rest = [$($tail)*]
+        );
+    };
+
+    (
+        @parse
+        meta = $meta:tt
+        locals = $loc:tt
+        globals = $glob:tt
+        sfields = $sf:tt
+        gfields = $gf:tt
+        ginits = $gi:tt
+        gnames = $gn:tt
+        assigns = $asg:tt
+        rules = $rules:tt
+        sub = $sub:tt
+        rest = [flag $field:ident ($($fl:tt)+) $($tail:tt)*]
+    ) => {
+        $crate::clasp!(
+            @start_mods local (flag $field ($($fl)+)) $field bool, bool, false,
+            [meta = $meta locals = $loc globals = $glob sfields = $sf gfields = $gf ginits = $gi gnames = $gn assigns = $asg rules = $rules sub = $sub]
+            [$($tail)*]
+        );
+    };
+    (
+        @parse
+        meta = $meta:tt locals = $loc:tt globals = $glob:tt sfields = $sf:tt gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt assigns = $asg:tt rules = $rules:tt sub = $sub:tt
+        rest = [global flag $field:ident ($($fl:tt)+) $($tail:tt)*]
+    ) => {
+        $crate::clasp!(
+            @start_mods global (flag $field ($($fl)+)) $field bool, bool, false,
+            [meta = $meta locals = $loc globals = $glob sfields = $sf gfields = $gf ginits = $gi gnames = $gn assigns = $asg rules = $rules sub = $sub]
+            [$($tail)*]
+        );
+    };
+    (
+        @parse
+        meta = $meta:tt locals = $loc:tt globals = $glob:tt sfields = $sf:tt gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt assigns = $asg:tt rules = $rules:tt sub = $sub:tt
+        rest = [count $field:ident ($($fl:tt)+) : $ty:ty $($tail:tt)*]
+    ) => {
+        $crate::clasp!(
+            @start_mods local (count $field $ty ($($fl)+)) $field $ty, $ty, <$ty as $crate::CountInt>::zero(),
+            [meta = $meta locals = $loc globals = $glob sfields = $sf gfields = $gf ginits = $gi gnames = $gn assigns = $asg rules = $rules sub = $sub]
+            [$($tail)*]
+        );
+    };
+    (
+        @parse
+        meta = $meta:tt locals = $loc:tt globals = $glob:tt sfields = $sf:tt gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt assigns = $asg:tt rules = $rules:tt sub = $sub:tt
+        rest = [count $field:ident ($($fl:tt)+) $($tail:tt)*]
+    ) => {
+        $crate::clasp!(
+            @start_mods local (count $field u8 ($($fl)+)) $field u8, u8, 0u8,
+            [meta = $meta locals = $loc globals = $glob sfields = $sf gfields = $gf ginits = $gi gnames = $gn assigns = $asg rules = $rules sub = $sub]
+            [$($tail)*]
+        );
+    };
+    (
+        @parse
+        meta = $meta:tt locals = $loc:tt globals = $glob:tt sfields = $sf:tt gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt assigns = $asg:tt rules = $rules:tt sub = $sub:tt
+        rest = [global count $field:ident ($($fl:tt)+) : $ty:ty $($tail:tt)*]
+    ) => {
+        $crate::clasp!(
+            @start_mods global (count $field $ty ($($fl)+)) $field $ty, $ty, <$ty as $crate::CountInt>::zero(),
+            [meta = $meta locals = $loc globals = $glob sfields = $sf gfields = $gf ginits = $gi gnames = $gn assigns = $asg rules = $rules sub = $sub]
+            [$($tail)*]
+        );
+    };
+    (
+        @parse
+        meta = $meta:tt locals = $loc:tt globals = $glob:tt sfields = $sf:tt gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt assigns = $asg:tt rules = $rules:tt sub = $sub:tt
+        rest = [global count $field:ident ($($fl:tt)+) $($tail:tt)*]
+    ) => {
+        $crate::clasp!(
+            @start_mods global (count $field u8 ($($fl)+)) $field u8, u8, 0u8,
+            [meta = $meta locals = $loc globals = $glob sfields = $sf gfields = $gf ginits = $gi gnames = $gn assigns = $asg rules = $rules sub = $sub]
+            [$($tail)*]
+        );
+    };
+    (
+        @parse
+        meta = $meta:tt locals = $loc:tt globals = $glob:tt sfields = $sf:tt gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt assigns = $asg:tt rules = $rules:tt sub = $sub:tt
+        rest = [toggle $field:ident ($($fl:tt)+) = $def:expr , $($tail:tt)*]
+    ) => {
+        $crate::clasp!(
+            @start_mods local (toggle $field ($($fl)+) ($def)) $field bool, Option<bool>, None,
+            [meta = $meta locals = $loc globals = $glob sfields = $sf gfields = $gf ginits = $gi gnames = $gn assigns = $asg rules = $rules sub = $sub]
+            [, $($tail)*]
+        );
+    };
+    (
+        @parse
+        meta = $meta:tt locals = $loc:tt globals = $glob:tt sfields = $sf:tt gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt assigns = $asg:tt rules = $rules:tt sub = $sub:tt
+        rest = [toggle $field:ident ($($fl:tt)+) = $def:expr $help:literal ; $($tail:tt)*]
+    ) => {
+        $crate::clasp!(
+            @start_mods local (toggle $field ($($fl)+) ($def)) $field bool, Option<bool>, None,
+            [meta = $meta locals = $loc globals = $glob sfields = $sf gfields = $gf ginits = $gi gnames = $gn assigns = $asg rules = $rules sub = $sub]
+            [$help ; $($tail)*]
+        );
+    };
+    (
+        @parse
+        meta = $meta:tt locals = $loc:tt globals = $glob:tt sfields = $sf:tt gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt assigns = $asg:tt rules = $rules:tt sub = $sub:tt
+        rest = [global toggle $field:ident ($($fl:tt)+) = $def:expr , $($tail:tt)*]
+    ) => {
+        $crate::clasp!(
+            @start_mods global (toggle $field ($($fl)+) ($def)) $field bool, Option<bool>, None,
+            [meta = $meta locals = $loc globals = $glob sfields = $sf gfields = $gf ginits = $gi gnames = $gn assigns = $asg rules = $rules sub = $sub]
+            [, $($tail)*]
+        );
+    };
+    (
+        @parse
+        meta = $meta:tt locals = $loc:tt globals = $glob:tt sfields = $sf:tt gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt assigns = $asg:tt rules = $rules:tt sub = $sub:tt
+        rest = [global toggle $field:ident ($($fl:tt)+) = $def:expr $help:literal ; $($tail:tt)*]
+    ) => {
+        $crate::clasp!(
+            @start_mods global (toggle $field ($($fl)+) ($def)) $field bool, Option<bool>, None,
+            [meta = $meta locals = $loc globals = $glob sfields = $sf gfields = $gf ginits = $gi gnames = $gn assigns = $asg rules = $rules sub = $sub]
+            [$help ; $($tail)*]
+        );
+    };
+    (
+        @parse
+        meta = $meta:tt locals = $loc:tt globals = $glob:tt sfields = $sf:tt gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt assigns = $asg:tt rules = $rules:tt sub = $sub:tt
+        rest = [opt $field:ident ($($fl:tt)+) : Option<$inner:ty> $($tail:tt)*]
+    ) => {
+        $crate::clasp!(
+            @start_mods local (opt_opt $field $inner ($($fl)+)) $field Option<$inner>, Option<$inner>, None,
+            [meta = $meta locals = $loc globals = $glob sfields = $sf gfields = $gf ginits = $gi gnames = $gn assigns = $asg rules = $rules sub = $sub]
+            [$($tail)*]
+        );
+    };
+    (
+        @parse
+        meta = $meta:tt locals = $loc:tt globals = $glob:tt sfields = $sf:tt gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt assigns = $asg:tt rules = $rules:tt sub = $sub:tt
+        rest = [opt $field:ident ($($fl:tt)+) : Vec<$inner:ty> $($tail:tt)*]
+    ) => {
+        $crate::clasp!(
+            @start_mods local (opt_vec $field $inner ($($fl)+)) $field Vec<$inner>, Vec<$inner>, Vec::new(),
+            [meta = $meta locals = $loc globals = $glob sfields = $sf gfields = $gf ginits = $gi gnames = $gn assigns = $asg rules = $rules sub = $sub]
+            [$($tail)*]
+        );
+    };
+    (
+        @parse
+        meta = $meta:tt locals = $loc:tt globals = $glob:tt sfields = $sf:tt gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt assigns = $asg:tt rules = $rules:tt sub = $sub:tt
+        rest = [opt $field:ident ($($fl:tt)+) : $ty:ty = $def:expr , $($tail:tt)*]
+    ) => {
+        $crate::clasp!(
+            @start_mods local (opt_def $field $ty ($($fl)+) ($def)) $field $ty, Option<$ty>, None,
+            [meta = $meta locals = $loc globals = $glob sfields = $sf gfields = $gf ginits = $gi gnames = $gn assigns = $asg rules = $rules sub = $sub]
+            [, $($tail)*]
+        );
+    };
+    (
+        @parse
+        meta = $meta:tt locals = $loc:tt globals = $glob:tt sfields = $sf:tt gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt assigns = $asg:tt rules = $rules:tt sub = $sub:tt
+        rest = [opt $field:ident ($($fl:tt)+) : $ty:ty = $def:expr $help:literal ; $($tail:tt)*]
+    ) => {
+        $crate::clasp!(
+            @start_mods local (opt_def $field $ty ($($fl)+) ($def)) $field $ty, Option<$ty>, None,
+            [meta = $meta locals = $loc globals = $glob sfields = $sf gfields = $gf ginits = $gi gnames = $gn assigns = $asg rules = $rules sub = $sub]
+            [$help ; $($tail)*]
+        );
+    };
+    (
+        @parse
+        meta = $meta:tt locals = $loc:tt globals = $glob:tt sfields = $sf:tt gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt assigns = $asg:tt rules = $rules:tt sub = $sub:tt
+        rest = [opt $field:ident ($($fl:tt)+) : $ty:ty $($tail:tt)*]
+    ) => {
+        $crate::clasp!(
+            @start_mods local (opt_req $field $ty ($($fl)+)) $field $ty, Option<$ty>, None,
+            [meta = $meta locals = $loc globals = $glob sfields = $sf gfields = $gf ginits = $gi gnames = $gn assigns = $asg rules = $rules sub = $sub]
+            [$($tail)*]
+        );
+    };
+    (
+        @parse
+        meta = $meta:tt locals = $loc:tt globals = $glob:tt sfields = $sf:tt gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt assigns = $asg:tt rules = $rules:tt sub = $sub:tt
+        rest = [global opt $field:ident ($($fl:tt)+) : Option<$inner:ty> $($tail:tt)*]
+    ) => {
+        $crate::clasp!(
+            @start_mods global (opt_opt $field $inner ($($fl)+)) $field Option<$inner>, Option<$inner>, None,
+            [meta = $meta locals = $loc globals = $glob sfields = $sf gfields = $gf ginits = $gi gnames = $gn assigns = $asg rules = $rules sub = $sub]
+            [$($tail)*]
+        );
+    };
+    (
+        @parse
+        meta = $meta:tt locals = $loc:tt globals = $glob:tt sfields = $sf:tt gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt assigns = $asg:tt rules = $rules:tt sub = $sub:tt
+        rest = [global opt $field:ident ($($fl:tt)+) : Vec<$inner:ty> $($tail:tt)*]
+    ) => {
+        $crate::clasp!(
+            @start_mods global (opt_vec $field $inner ($($fl)+)) $field Vec<$inner>, Vec<$inner>, Vec::new(),
+            [meta = $meta locals = $loc globals = $glob sfields = $sf gfields = $gf ginits = $gi gnames = $gn assigns = $asg rules = $rules sub = $sub]
+            [$($tail)*]
+        );
+    };
+    (
+        @parse
+        meta = $meta:tt locals = $loc:tt globals = $glob:tt sfields = $sf:tt gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt assigns = $asg:tt rules = $rules:tt sub = $sub:tt
+        rest = [global opt $field:ident ($($fl:tt)+) : $ty:ty = $def:expr , $($tail:tt)*]
+    ) => {
+        $crate::clasp!(
+            @start_mods global (opt_def $field $ty ($($fl)+) ($def)) $field $ty, Option<$ty>, None,
+            [meta = $meta locals = $loc globals = $glob sfields = $sf gfields = $gf ginits = $gi gnames = $gn assigns = $asg rules = $rules sub = $sub]
+            [, $($tail)*]
+        );
+    };
+    (
+        @parse
+        meta = $meta:tt locals = $loc:tt globals = $glob:tt sfields = $sf:tt gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt assigns = $asg:tt rules = $rules:tt sub = $sub:tt
+        rest = [global opt $field:ident ($($fl:tt)+) : $ty:ty = $def:expr $help:literal ; $($tail:tt)*]
+    ) => {
+        $crate::clasp!(
+            @start_mods global (opt_def $field $ty ($($fl)+) ($def)) $field $ty, Option<$ty>, None,
+            [meta = $meta locals = $loc globals = $glob sfields = $sf gfields = $gf ginits = $gi gnames = $gn assigns = $asg rules = $rules sub = $sub]
+            [$help ; $($tail)*]
+        );
+    };
+    (
+        @parse
+        meta = $meta:tt locals = $loc:tt globals = $glob:tt sfields = $sf:tt gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt assigns = $asg:tt rules = $rules:tt sub = $sub:tt
+        rest = [global opt $field:ident ($($fl:tt)+) : $ty:ty $($tail:tt)*]
+    ) => {
+        $crate::clasp!(
+            @start_mods global (opt_req $field $ty ($($fl)+)) $field $ty, Option<$ty>, None,
+            [meta = $meta locals = $loc globals = $glob sfields = $sf gfields = $gf ginits = $gi gnames = $gn assigns = $asg rules = $rules sub = $sub]
+            [$($tail)*]
+        );
+    };
+    (
+        @parse
+        meta = $meta:tt locals = $loc:tt globals = $glob:tt sfields = $sf:tt gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt assigns = $asg:tt rules = $rules:tt sub = $sub:tt
+        rest = [pos $field:ident .. : Vec<$inner:ty> $($tail:tt)*]
+    ) => {
+        $crate::clasp!(
+            @start_mods local (pos_var $field $inner) $field Vec<$inner>, Vec<$inner>, Vec::new(),
+            [meta = $meta locals = $loc globals = $glob sfields = $sf gfields = $gf ginits = $gi gnames = $gn assigns = $asg rules = $rules sub = $sub]
+            [$($tail)*]
+        );
+    };
+    (
+        @parse
+        meta = $meta:tt locals = $loc:tt globals = $glob:tt sfields = $sf:tt gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt assigns = $asg:tt rules = $rules:tt sub = $sub:tt
+        rest = [pos $field:ident : Option<$inner:ty> $($tail:tt)*]
+    ) => {
+        $crate::clasp!(
+            @start_mods local (pos_opt $field $inner) $field Option<$inner>, Option<$inner>, None,
+            [meta = $meta locals = $loc globals = $glob sfields = $sf gfields = $gf ginits = $gi gnames = $gn assigns = $asg rules = $rules sub = $sub]
+            [$($tail)*]
+        );
+    };
+    (
+        @parse
+        meta = $meta:tt locals = $loc:tt globals = $glob:tt sfields = $sf:tt gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt assigns = $asg:tt rules = $rules:tt sub = $sub:tt
+        rest = [pos $field:ident : $ty:ty $($tail:tt)*]
+    ) => {
+        $crate::clasp!(
+            @start_mods local (pos_req $field $ty) $field $ty, Option<$ty>, None,
+            [meta = $meta locals = $loc globals = $glob sfields = $sf gfields = $gf ginits = $gi gnames = $gn assigns = $asg rules = $rules sub = $sub]
+            [$($tail)*]
+        );
+    };
+
+    (
+        @parse
+        meta = $meta:tt locals = $loc:tt globals = $glob:tt sfields = $sf:tt gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt assigns = $asg:tt
+        rules = [$($rules:tt)*] sub = $sub:tt
+        rest = [rules { $($rbody:tt)* } $($rest:tt)*]
+    ) => {
+        $crate::clasp!(
+            @parse
+            meta = $meta locals = $loc globals = $glob sfields = $sf gfields = $gf ginits = $gi gnames = $gn assigns = $asg
+            rules = [$($rules)* $($rbody)*] sub = $sub rest = [$($rest)*]
+        );
+    };
+
+    (
+        @parse
+        meta = [$vis:vis, $($mrest:tt)*] locals = $loc:tt globals = $glob:tt
+        sfields = [$($sf:tt)*] gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt
+        assigns = [$($asg:tt)*] rules = $rules:tt sub = []
+        rest = [subcommand $field:ident : Option<$Enum:ident> { $($cmds:tt)* } $($rest:tt)*]
+    ) => {
+        $crate::clasp!(
+            @eat_cmds
+            kind = sub_opt
+            field = $field
+            enum_name = $Enum
+            state = [
+                meta = [$vis, $($mrest)*] locals = $loc globals = $glob
+                sfields = [$($sf)* $vis $field: Option<$Enum>,] gfields = $gf ginits = $gi gnames = $gn
+                assigns = [$($asg)* $field,] rules = $rules
+            ]
+            parsed = []
+            cmds_rest = [$($cmds)*]
+            after = [$($rest)*]
+        );
+    };
+    (
+        @parse
+        meta = [$vis:vis, $($mrest:tt)*] locals = $loc:tt globals = $glob:tt
+        sfields = [$($sf:tt)*] gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt
+        assigns = [$($asg:tt)*] rules = $rules:tt sub = []
+        rest = [subcommand $field:ident : $Enum:ident { $($cmds:tt)* } $($rest:tt)*]
+    ) => {
+        $crate::clasp!(
+            @eat_cmds
+            kind = sub_req
+            field = $field
+            enum_name = $Enum
+            state = [
+                meta = [$vis, $($mrest)*] locals = $loc globals = $glob
+                sfields = [$($sf)* $vis $field: $Enum,] gfields = $gf ginits = $gi gnames = $gn
+                assigns = [$($asg)* $field,] rules = $rules
+            ]
+            parsed = []
+            cmds_rest = [$($cmds)*]
+            after = [$($rest)*]
+        );
+    };
+
+    (
+        @eat_cmds
+        kind = $kind:ident field = $field:ident enum_name = $Enum:ident state = $state:tt
+        parsed = [$($p:tt)*]
+        cmds_rest = [cmd $Cmd:ident ($lit:literal $($cm:tt)*) $help:literal { $($cbody:tt)* } $($crest:tt)*]
+        after = $after:tt
+    ) => {
+        $crate::clasp!(
+            @eat_cmd_meta
+            kind = $kind field = $field enum_name = $Enum state = $state
+            parsed = [$($p)*]
+            cur = [$Cmd, $lit, [], false, None, None, false, $help, { $($cbody)* }]
+            cm_rest = [$($cm)*]
+            cmds_rest = [$($crest)*]
+            after = $after
+        );
+    };
+    (
+        @eat_cmds
+        kind = $kind:ident field = $field:ident enum_name = $Enum:ident
+        state = [meta = $meta:tt locals = $loc:tt globals = $glob:tt sfields = $sf:tt gfields = $gf:tt ginits = $gi:tt gnames = $gn:tt assigns = $asg:tt rules = $rules:tt]
+        parsed = [$($p:tt)*]
+        cmds_rest = []
+        after = [$($after:tt)*]
+    ) => {
+        $crate::clasp!(
+            @parse
+            meta = $meta locals = $loc globals = $glob sfields = $sf gfields = $gf ginits = $gi gnames = $gn assigns = $asg rules = $rules
+            sub = [$kind $field $Enum [$($p)*]]
+            rest = [$($after)*]
+        );
+    };
+
+    (
+        @eat_cmd_meta
+        kind = $kind:ident field = $field:ident enum_name = $Enum:ident state = $state:tt parsed = $p:tt
+        cur = [$Cmd:ident, $lit:literal, [$($al:literal),*], $hid:expr, $la:expr, $ah:expr, $covr:expr, $help:literal, $cbody:tt]
+        cm_rest = [, alias = $a:literal $($rest:tt)*]
+        cmds_rest = $crest:tt after = $after:tt
+    ) => {
+        $crate::clasp!(
+            @eat_cmd_meta
+            kind = $kind field = $field enum_name = $Enum state = $state parsed = $p
+            cur = [$Cmd, $lit, [$($al,)* $a], $hid, $la, $ah, $covr, $help, $cbody]
+            cm_rest = [$($rest)*] cmds_rest = $crest after = $after
+        );
+    };
+    (
+        @eat_cmd_meta
+        kind = $kind:ident field = $field:ident enum_name = $Enum:ident state = $state:tt parsed = $p:tt
+        cur = [$Cmd:ident, $lit:literal, $al:tt, $hid:expr, $la:expr, $ah:expr, $covr:expr, $help:literal, $cbody:tt]
+        cm_rest = [, hidden $($rest:tt)*]
+        cmds_rest = $crest:tt after = $after:tt
+    ) => {
+        $crate::clasp!(
+            @eat_cmd_meta
+            kind = $kind field = $field enum_name = $Enum state = $state parsed = $p
+            cur = [$Cmd, $lit, $al, true, $la, $ah, $covr, $help, $cbody]
+            cm_rest = [$($rest)*] cmds_rest = $crest after = $after
+        );
+    };
+    (
+        @eat_cmd_meta
+        kind = $kind:ident field = $field:ident enum_name = $Enum:ident state = $state:tt parsed = $p:tt
+        cur = [$Cmd:ident, $lit:literal, $al:tt, $hid:expr, $la:expr, $ah:expr, $covr:expr, $help:literal, $cbody:tt]
+        cm_rest = [, long_about = $nla:literal $($rest:tt)*]
+        cmds_rest = $crest:tt after = $after:tt
+    ) => {
+        $crate::clasp!(
+            @eat_cmd_meta
+            kind = $kind field = $field enum_name = $Enum state = $state parsed = $p
+            cur = [$Cmd, $lit, $al, $hid, Some($nla), $ah, $covr, $help, $cbody]
+            cm_rest = [$($rest)*] cmds_rest = $crest after = $after
+        );
+    };
+    (
+        @eat_cmd_meta
+        kind = $kind:ident field = $field:ident enum_name = $Enum:ident state = $state:tt parsed = $p:tt
+        cur = [$Cmd:ident, $lit:literal, $al:tt, $hid:expr, $la:expr, $ah:expr, $covr:expr, $help:literal, $cbody:tt]
+        cm_rest = [, after_help = $nah:literal $($rest:tt)*]
+        cmds_rest = $crest:tt after = $after:tt
+    ) => {
+        $crate::clasp!(
+            @eat_cmd_meta
+            kind = $kind field = $field enum_name = $Enum state = $state parsed = $p
+            cur = [$Cmd, $lit, $al, $hid, $la, Some($nah), $covr, $help, $cbody]
+            cm_rest = [$($rest)*] cmds_rest = $crest after = $after
+        );
+    };
+    (
+        @eat_cmd_meta
+        kind = $kind:ident field = $field:ident enum_name = $Enum:ident state = $state:tt parsed = $p:tt
+        cur = [$Cmd:ident, $lit:literal, $al:tt, $hid:expr, $la:expr, $ah:expr, $covr:expr, $help:literal, $cbody:tt]
+        cm_rest = [, args_override_self $($rest:tt)*]
+        cmds_rest = $crest:tt after = $after:tt
+    ) => {
+        $crate::clasp!(
+            @eat_cmd_meta
+            kind = $kind field = $field enum_name = $Enum state = $state parsed = $p
+            cur = [$Cmd, $lit, $al, $hid, $la, $ah, true, $help, $cbody]
+            cm_rest = [$($rest)*] cmds_rest = $crest after = $after
+        );
+    };
+    (
+        @eat_cmd_meta
+        kind = $kind:ident field = $field:ident enum_name = $Enum:ident state = $state:tt
+        parsed = [$($p:tt)*]
+        cur = [$($cur:tt)*]
+        cm_rest = []
+        cmds_rest = $crest:tt after = $after:tt
+    ) => {
+        $crate::clasp!(
+            @eat_cmds
+            kind = $kind field = $field enum_name = $Enum state = $state
+            parsed = [$($p)* (@cmd $($cur)*)]
+            cmds_rest = $crest after = $after
+        );
+    };
+
+    (
+        @parse
+        meta = [$vis:vis, $Name:ident, $bin:literal, $ver:expr, $about:literal, $la:expr, $ah:expr, $app_ovr:expr, $parent:expr, $role:ident]
+        locals = [$($loc:tt)*]
+        globals = [$($glob:tt)*]
+        sfields = [$($sf:tt)*]
+        gfields = [$($gf:tt)*]
+        ginits = [$($gi:tt)*]
+        gnames = [$($gn:tt)*]
+        assigns = [$($asg:tt)*]
+        rules = [$($rules:tt)*]
+        sub = [$($sub:tt)*]
+        rest = []
+    ) => {
+        #[derive(Drop)]
+        $vis struct $Name {
+            $($sf)*
+        }
+
+        $crate::clasp!(@emit_sub_items $vis $Name [$($sub)*]);
+
+        impl $Name {
+            pub const ARGS: &'static [$crate::Spec] = &[
+                $($crate::clasp!(@emit_spec false $loc),)*
+            ];
+
+            pub const GLOBALS: &'static [$crate::Spec] = &[
+                $($crate::clasp!(@emit_spec true $glob),)*
+            ];
+
+            pub const ANCESTOR: $crate::AncestorSpec = $crate::AncestorSpec {
+                name: $bin,
+                globals: Self::GLOBALS,
+                parent: $parent,
+            };
+
+            pub const COMMANDS: &'static [$crate::SubcmdSpec] = $crate::clasp!(@emit_cmd_specs [$($sub)*]);
+
+            pub const SPEC: $crate::AppSpec = $crate::AppSpec {
+                name: $bin,
+                version: $ver,
+                about: $about,
+                long_about: $la,
+                after_help: $ah,
+                parent: $parent,
+                args: Self::ARGS,
+                globals: Self::GLOBALS,
+                commands: Self::COMMANDS,
+                subcommand_required: $crate::clasp!(@is_sub_req [$($sub)*]),
+            };
+
+            pub fn parse_into<'a, S: $crate::ArgStream<'a> + Drop, G: $crate::GlobalSink<'a>>(
+                lex: &mut $crate::Lexer<'a, S>,
+                parent_globals: &mut G,
+            ) -> Result<$Name, $crate::Outcome<'a>> {
+                let mut none = $crate::NoFallback;
+                Self::parse_into_with(lex, parent_globals, &mut none)
+            }
+
+            pub fn parse_into_with<
+                'a,
+                S: $crate::ArgStream<'a> + Drop,
+                G: $crate::GlobalSink<'a>,
+                F: $crate::SubcommandFallback<'a>,
+            >(
+                lex: &mut $crate::Lexer<'a, S>,
+                parent_globals: &mut G,
+                fallback: &mut F,
+            ) -> Result<$Name, $crate::Outcome<'a>> {
+                #[derive(Drop)]
+                struct LocalGlobals {
+                    $($gf)*
+                }
+
+                impl LocalGlobals {
+                    fn init() -> LocalGlobals {
+                        LocalGlobals {
+                            $($gi)*
+                        }
+                    }
+                }
+
+                impl<'g> $crate::GlobalSink<'g> for LocalGlobals {
+                    fn consume_global<GS: $crate::ArgStream<'g> + Drop>(
+                        &mut self,
+                        tok: $crate::Token<'g>,
+                        lex: &mut $crate::Lexer<'g, GS>,
+                    ) -> Result<bool, $crate::Error<'g>> {
+                        use $crate::ParseStd as _;
+                        let _ = lex;
+                        let app_ovr: bool = $app_ovr;
+                        let _ = app_ovr;
+                        match tok {
+                            $crate::Token::Short(b) => {
+                                let _ = b;
+                                $(
+                                    $crate::clasp!(@match_short_global $Name app_ovr self b lex $glob);
+                                )*
+                                Ok(false)
+                            }
+                            $crate::Token::Long(name) => {
+                                let _ = name;
+                                $(
+                                    $crate::clasp!(@match_long_global $Name app_ovr self name lex $glob);
+                                )*
+                                Ok(false)
+                            }
+                            $crate::Token::Value(_) => Ok(false),
+                        }
+                    }
+                }
+
+                use $crate::ParseStd as _;
+                let app_ovr: bool = $app_ovr;
+                let _ = app_ovr;
+                let mut local_globals = LocalGlobals::init();
+                $(
+                    $crate::clasp!(@slot_local $loc);
+                )*
+                let mut pos_count: usize = 0;
+                let mut fallback_matched = false;
+                $crate::clasp!(@sub_slot_init [$($sub)*]);
+
+                loop {
+                    let tok = match lex.next_token() {
+                        Ok(Some(t)) => t,
+                        Ok(None) => break,
+                        Err($crate::LexError::UnusedValue(v)) => {
+                            return Err($crate::Outcome::Error($crate::Error::new(
+                                $crate::ErrorKind::UnexpectedValue,
+                                v,
+                                "",
+                                &$Name::SPEC,
+                            )));
+                        }
+                    };
+
+                    match tok {
+                        $crate::Token::Short(b) => {
+                            let mut handled = false;
+                            $(
+                                if !handled {
+                                    $crate::clasp!(@match_short_local $Name app_ovr handled b lex $loc);
+                                }
+                            )*
+                            if !handled {
+                                match $crate::GlobalSink::consume_global(&mut local_globals, $crate::Token::Short(b), lex) {
+                                    Ok(true) => handled = true,
+                                    Ok(false) => {}
+                                    Err(e) => return Err($crate::Outcome::Error(e)),
+                                }
+                            }
+                            if !handled {
+                                match parent_globals.consume_global($crate::Token::Short(b), lex) {
+                                    Ok(true) => handled = true,
+                                    Ok(false) => {}
+                                    Err(e) => return Err($crate::Outcome::Error(e)),
+                                }
+                            }
+                            if !handled {
+                                if b == b'h' {
+                                    if let Some(v) = lex.reject_attached() {
+                                        return Err($crate::Outcome::Error($crate::Error::new(
+                                            $crate::ErrorKind::UnexpectedValue,
+                                            v,
+                                            "",
+                                            &$Name::SPEC,
+                                        )));
+                                    }
+                                    return Err($crate::Outcome::ShortHelp(&$Name::SPEC));
+                                }
+                                if b == b'V' {
+                                    if let Some(v) = $Name::SPEC.version {
+                                        if let Some(att) = lex.reject_attached() {
+                                            return Err($crate::Outcome::Error($crate::Error::new(
+                                                $crate::ErrorKind::UnexpectedValue,
+                                                att,
+                                                "",
+                                                &$Name::SPEC,
+                                            )));
+                                        }
+                                        return Err($crate::Outcome::Version($Name::SPEC.name, v));
+                                    }
+                                }
+                                let mut allow_neg = false;
+                                let mut allow_any = false;
+                                let mut chk_pos: usize = 0;
+                                $(
+                                    $crate::clasp!(@pos_hyphen_caps allow_neg allow_any chk_pos pos_count $loc);
+                                )*
+                                let _ = chk_pos;
+                                let mut recovered = false;
+                                if allow_any || allow_neg {
+                                    if let Some(raw) = lex.recover_unmatched_short(allow_any) {
+                                        let mut cur_pos: usize = 0;
+                                        $(
+                                            $crate::clasp!(@match_pos_normal $Name recovered cur_pos pos_count raw lex $loc);
+                                        )*
+                                        let _ = cur_pos;
+                                    }
+                                }
+                                if !recovered {
+                                    return Err($crate::Outcome::Error($crate::Error::unknown_short(
+                                        b,
+                                        &$Name::SPEC,
+                                    )));
+                                }
+                            }
+                        }
+                        $crate::Token::Long(name) => {
+                            let mut handled = false;
+                            $(
+                                if !handled {
+                                    $crate::clasp!(@match_long_local $Name app_ovr handled name lex $loc);
+                                }
+                            )*
+                            if !handled {
+                                match $crate::GlobalSink::consume_global(&mut local_globals, $crate::Token::Long(name), lex) {
+                                    Ok(true) => handled = true,
+                                    Ok(false) => {}
+                                    Err(e) => return Err($crate::Outcome::Error(e)),
+                                }
+                            }
+                            if !handled {
+                                match parent_globals.consume_global($crate::Token::Long(name), lex) {
+                                    Ok(true) => handled = true,
+                                    Ok(false) => {}
+                                    Err(e) => return Err($crate::Outcome::Error(e)),
+                                }
+                            }
+                            if !handled {
+                                if $crate::bytes_eq(name, b"help") {
+                                    if let Some(v) = lex.reject_attached() {
+                                        return Err($crate::Outcome::Error($crate::Error::new(
+                                            $crate::ErrorKind::UnexpectedValue,
+                                            v,
+                                            "",
+                                            &$Name::SPEC,
+                                        )));
+                                    }
+                                    return Err($crate::Outcome::Help(&$Name::SPEC));
+                                }
+                                if $crate::bytes_eq(name, b"version") {
+                                    if let Some(v) = $Name::SPEC.version {
+                                        if let Some(att) = lex.reject_attached() {
+                                            return Err($crate::Outcome::Error($crate::Error::new(
+                                                $crate::ErrorKind::UnexpectedValue,
+                                                att,
+                                                "",
+                                                &$Name::SPEC,
+                                            )));
+                                        }
+                                        return Err($crate::Outcome::Version($Name::SPEC.name, v));
+                                    }
+                                }
+                                let mut allow_neg = false;
+                                let mut allow_any = false;
+                                let mut chk_pos: usize = 0;
+                                $(
+                                    $crate::clasp!(@pos_hyphen_caps allow_neg allow_any chk_pos pos_count $loc);
+                                )*
+                                let _ = chk_pos;
+                                let _ = allow_neg;
+                                let mut recovered = false;
+                                if allow_any {
+                                    if let Some(raw) = lex.recover_unmatched_long() {
+                                        let mut cur_pos: usize = 0;
+                                        $(
+                                            $crate::clasp!(@match_pos_normal $Name recovered cur_pos pos_count raw lex $loc);
+                                        )*
+                                        let _ = cur_pos;
+                                    }
+                                }
+                                if !recovered {
+                                    return Err($crate::Outcome::Error($crate::Error::new(
+                                        $crate::ErrorKind::UnknownFlag,
+                                        name,
+                                        "",
+                                        &$Name::SPEC,
+                                    )));
+                                }
+                            }
+                        }
+                        $crate::Token::Value(val) => {
+                            let mut consumed = false;
+                            let after_dd = lex.in_dash_dash();
+                            let mut has_last = false;
+                            $(
+                                $crate::clasp!(@mark_has_last has_last $loc);
+                            )*
+                            if after_dd {
+                                $(
+                                    $crate::clasp!(@match_pos_last $Name consumed val $loc);
+                                )*
+                            }
+                            if !consumed && !(after_dd && has_last) {
+                                let mut cur_pos: usize = 0;
+                                $(
+                                    $crate::clasp!(@match_pos_normal $Name consumed cur_pos pos_count val lex $loc);
+                                )*
+                                let _ = cur_pos;
+                            }
+                            if !consumed && !after_dd {
+                                $crate::clasp!(@dispatch_sub $Name consumed val lex parent_globals local_globals [$($sub)*]);
+                            }
+                            if !consumed && !after_dd {
+                                let mut chained = $crate::ChainedGlobals {
+                                    parent: parent_globals,
+                                    local: &mut local_globals,
+                                };
+                                match fallback.dispatch_subcommand(val, lex, &mut chained) {
+                                    Ok($crate::FallbackAction::Matched) => {
+                                        fallback_matched = true;
+                                        consumed = true;
+                                    }
+                                    Ok($crate::FallbackAction::ShortCircuit) => {
+                                        return Err($crate::Outcome::Handled);
+                                    }
+                                    Ok($crate::FallbackAction::NotMatched) => {}
+                                    Err(e) => return Err($crate::Outcome::Error(e)),
+                                }
+                            }
+                            if !consumed && !after_dd && $Name::SPEC.commands.len() > 0 && $crate::bytes_eq(val, b"help") {
+                                match $crate::resolve_help_subcommand(&$Name::SPEC, lex) {
+                                    Ok(target) => return Err($crate::Outcome::Help(target)),
+                                    Err(e) => return Err($crate::Outcome::Error(e)),
+                                }
+                            }
+                            if !consumed {
+                                let kind = if after_dd {
+                                    $crate::ErrorKind::UnexpectedPositional
+                                } else {
+                                    $crate::clasp!(@unmatched_value_kind [$($sub)*])
+                                };
+                                return Err($crate::Outcome::Error($crate::Error::new(
+                                    kind,
+                                    val,
+                                    "",
+                                    &$Name::SPEC,
+                                )));
+                            }
+                            if $crate::clasp!(@sub_was_set [$($sub)*]) || fallback_matched {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = pos_count;
+                let _ = fallback_matched;
+
+                let LocalGlobals { $($gn)* } = local_globals;
+                $(
+                    $crate::clasp!(@finalize_slot $Name $loc);
+                )*
+                $(
+                    $crate::clasp!(@finalize_slot $Name $glob);
+                )*
+                $crate::clasp!(@check_rules $Name [$($rules)*]);
+                $crate::clasp!(@finalize_sub $Name [$($sub)*]);
+
+                Ok($Name {
+                    $($asg)*
+                })
+            }
+
+            $crate::clasp!(@emit_root_methods $role $Name);
+        }
+
+        $crate::clasp!(@emit_root_impl $role $Name);
+    };
+
+    (@emit_root_methods root $Name:ident) => {
+        pub fn try_parse_slice<'a>(args: &'a [&'a [u8]]) -> Result<$Name, $crate::Outcome<'a>> {
+            let mut lex = $crate::Lexer::new($crate::SliceStream::new(args));
+            let mut root = $crate::NoGlobals;
+            Self::parse_into(&mut lex, &mut root)
+        }
+
+        pub fn try_parse_env() -> Result<$Name, $crate::Outcome<'static>> {
+            let mut lex = $crate::Lexer::new($crate::EnvStream::from_env());
+            let mut root = $crate::NoGlobals;
+            Self::parse_into(&mut lex, &mut root)
+        }
+    };
+    (@emit_root_methods child $Name:ident) => {};
+
+    (@emit_root_impl root $Name:ident) => {
+        impl $crate::Clasp for $Name {
+            fn try_parse_env() -> Result<$Name, $crate::Outcome<'static>> {
+                let mut lex = $crate::Lexer::new($crate::EnvStream::from_env());
+                let mut root = $crate::NoGlobals;
+                $Name::parse_into(&mut lex, &mut root)
+            }
+
+            fn try_parse_slice<'a>(args: &'a [&'a [u8]]) -> Result<$Name, $crate::Outcome<'a>> {
+                let mut lex = $crate::Lexer::new($crate::SliceStream::new(args));
+                let mut root = $crate::NoGlobals;
+                $Name::parse_into(&mut lex, &mut root)
+            }
+
+            fn try_parse_with<'a, S: $crate::ArgStream<'a> + Drop, F: $crate::SubcommandFallback<'a>>(
+                lex: &mut $crate::Lexer<'a, S>,
+                fallback: &mut F,
+            ) -> Result<$Name, $crate::Outcome<'a>> {
+                let mut root = $crate::NoGlobals;
+                $Name::parse_into_with(lex, &mut root, fallback)
+            }
+        }
+    };
+    (@emit_root_impl child $Name:ident) => {};
+
+    (@is_sub_req []) => { false };
+    (@is_sub_req [sub_req $f:ident $E:ident $cmds:tt]) => { true };
+    (@is_sub_req [sub_opt $f:ident $E:ident $cmds:tt]) => { false };
+
+    (@emit_sub_items $vis:vis $Parent:ident []) => {};
+    (@emit_sub_items $vis:vis $Parent:ident [$kind:ident $sfield:ident $Enum:ident [$( (@cmd $Cmd:ident, $lit:literal, $al:tt, $hid:expr, $la:expr, $ah:expr, $covr:expr, $help:literal, { $($cbody:tt)* }) )*]]) => {
+        #[derive(Drop)]
+        $vis enum $Enum {
+            $($Cmd($Cmd),)*
+        }
+        $(
+            $crate::clasp!(
+                @parse
+                meta = [$vis, $Cmd, $lit, None, $help, $la, $ah, $covr, Some(&$Parent::ANCESTOR), child]
+                locals = []
+                globals = []
+                sfields = []
+                gfields = []
+                ginits = []
+                gnames = []
+                assigns = []
+                rules = []
+                sub = []
+                rest = [$($cbody)*]
+            );
+        )*
+    };
+
+    (@emit_cmd_specs []) => { &[] };
+    (@emit_cmd_specs [$kind:ident $sfield:ident $Enum:ident [$( (@cmd $Cmd:ident, $lit:literal, [$($al:literal),*], $hid:expr, $la:expr, $ah:expr, $covr:expr, $help:literal, $cbody:tt) )*]]) => {
+        &[
+            $($crate::SubcmdSpec { name: $lit, aliases: &[$($al),*], help: $help, hidden: $hid, spec: &$Cmd::SPEC },)*
+        ]
+    };
+
+    (@env_opt (env $e:literal)) => { Some($e) };
+    (@env_opt (noenv)) => { None };
+
+    (@delim_opt (delim $d:literal)) => { Some($crate::delim_byte($d)) };
+    (@delim_opt (nodelim)) => { None };
+
+    (@vname_or (some $v:literal) $field:ident) => { $v };
+    (@vname_or (none) $field:ident) => { stringify!($field) };
+
+    (@head_opt (some $h:literal)) => { Some($h) };
+    (@head_opt (none)) => { None };
+
+    (@def_miss_opt (some $e:expr)) => { Some(stringify!($e)) };
+    (@def_miss_opt (none)) => { None };
+
+    (@def_text_or (some $d:literal) $def:expr) => { Some($d) };
+    (@def_text_or (none) $def:expr) => { Some(stringify!($def)) };
+
+    (@choices_or (some $c:expr)) => { $c };
+    (@choices_or (none)) => { &[] };
+
+    (@is_last (last)) => { true };
+    (@is_last $other:tt) => { false };
+
+    (@is_trailing (trailing)) => { true };
+    (@is_trailing $other:tt) => { false };
+
+    (@emit_spec $g:literal (flag $field:ident ($($fl:tt)+) [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        $crate::Spec {
+            short: $crate::clasp!(@flag_short $($fl)+),
+            long: $crate::clasp!(@flag_long $($fl)+),
+            aliases: &[$($al),*],
+            kind: $crate::ArgKind::Flag {
+                env: $crate::clasp!(@env_opt $env),
+            },
+            help: $help,
+            heading: $crate::clasp!(@head_opt $hd),
+            global: $g,
+            hidden: $hid,
+            allow_hyphen: $hyp,
+        }
+    };
+    (@emit_spec $g:literal (count $field:ident $ty:ty ($($fl:tt)+) [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        $crate::Spec {
+            short: $crate::clasp!(@flag_short $($fl)+),
+            long: $crate::clasp!(@flag_long $($fl)+),
+            aliases: &[$($al),*],
+            kind: $crate::ArgKind::Count,
+            help: $help,
+            heading: $crate::clasp!(@head_opt $hd),
+            global: $g,
+            hidden: $hid,
+            allow_hyphen: $hyp,
+        }
+    };
+    (@emit_spec $g:literal (toggle $field:ident ($($fl:tt)+) ($def:expr) [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        $crate::Spec {
+            short: $crate::clasp!(@toggle_short $($fl)+),
+            long: Some($crate::clasp!(@toggle_pos $($fl)+)),
+            aliases: &[$($al),*],
+            kind: $crate::ArgKind::Toggle {
+                neg: $crate::clasp!(@toggle_neg $($fl)+),
+                default_on: $def,
+                env: $crate::clasp!(@env_opt $env),
+            },
+            help: $help,
+            heading: $crate::clasp!(@head_opt $hd),
+            global: $g,
+            hidden: $hid,
+            allow_hyphen: $hyp,
+        }
+    };
+    (@emit_spec $g:literal (opt_opt $field:ident $ty:ty ($($fl:tt)+) [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        $crate::Spec {
+            short: $crate::clasp!(@flag_short $($fl)+),
+            long: $crate::clasp!(@flag_long $($fl)+),
+            aliases: &[$($al),*],
+            kind: $crate::ArgKind::Opt {
+                value_name: $crate::clasp!(@vname_or $vn $field),
+                default_text: None,
+                env: $crate::clasp!(@env_opt $env),
+                required: false,
+                multi: false,
+                possible_values: $crate::clasp!(@choices_or $ch),
+                default_missing: $crate::clasp!(@def_miss_opt $dm),
+                require_equals: $req,
+                value_delimiter: $crate::clasp!(@delim_opt $delim),
+            },
+            help: $help,
+            heading: $crate::clasp!(@head_opt $hd),
+            global: $g,
+            hidden: $hid,
+            allow_hyphen: $hyp,
+        }
+    };
+    (@emit_spec $g:literal (opt_vec $field:ident $ty:ty ($($fl:tt)+) [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        $crate::Spec {
+            short: $crate::clasp!(@flag_short $($fl)+),
+            long: $crate::clasp!(@flag_long $($fl)+),
+            aliases: &[$($al),*],
+            kind: $crate::ArgKind::Opt {
+                value_name: $crate::clasp!(@vname_or $vn $field),
+                default_text: None,
+                env: $crate::clasp!(@env_opt $env),
+                required: false,
+                multi: true,
+                possible_values: $crate::clasp!(@choices_or $ch),
+                default_missing: $crate::clasp!(@def_miss_opt $dm),
+                require_equals: $req,
+                value_delimiter: $crate::clasp!(@delim_opt $delim),
+            },
+            help: $help,
+            heading: $crate::clasp!(@head_opt $hd),
+            global: $g,
+            hidden: $hid,
+            allow_hyphen: $hyp,
+        }
+    };
+    (@emit_spec $g:literal (opt_def $field:ident $ty:ty ($($fl:tt)+) ($def:expr) [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        $crate::Spec {
+            short: $crate::clasp!(@flag_short $($fl)+),
+            long: $crate::clasp!(@flag_long $($fl)+),
+            aliases: &[$($al),*],
+            kind: $crate::ArgKind::Opt {
+                value_name: $crate::clasp!(@vname_or $vn $field),
+                default_text: $crate::clasp!(@def_text_or $dd $def),
+                env: $crate::clasp!(@env_opt $env),
+                required: false,
+                multi: false,
+                possible_values: $crate::clasp!(@choices_or $ch),
+                default_missing: $crate::clasp!(@def_miss_opt $dm),
+                require_equals: $req,
+                value_delimiter: $crate::clasp!(@delim_opt $delim),
+            },
+            help: $help,
+            heading: $crate::clasp!(@head_opt $hd),
+            global: $g,
+            hidden: $hid,
+            allow_hyphen: $hyp,
+        }
+    };
+    (@emit_spec $g:literal (opt_req $field:ident $ty:ty ($($fl:tt)+) [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        $crate::Spec {
+            short: $crate::clasp!(@flag_short $($fl)+),
+            long: $crate::clasp!(@flag_long $($fl)+),
+            aliases: &[$($al),*],
+            kind: $crate::ArgKind::Opt {
+                value_name: $crate::clasp!(@vname_or $vn $field),
+                default_text: None,
+                env: $crate::clasp!(@env_opt $env),
+                required: true,
+                multi: false,
+                possible_values: $crate::clasp!(@choices_or $ch),
+                default_missing: $crate::clasp!(@def_miss_opt $dm),
+                require_equals: $req,
+                value_delimiter: $crate::clasp!(@delim_opt $delim),
+            },
+            help: $help,
+            heading: $crate::clasp!(@head_opt $hd),
+            global: $g,
+            hidden: $hid,
+            allow_hyphen: $hyp,
+        }
+    };
+    (@emit_spec $g:literal (pos_opt $field:ident $ty:ty [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        $crate::Spec {
+            short: None,
+            long: None,
+            aliases: &[],
+            kind: $crate::ArgKind::Pos {
+                value_name: $crate::clasp!(@vname_or $vn $field),
+                env: $crate::clasp!(@env_opt $env),
+                required: false,
+                variadic: false,
+                possible_values: $crate::clasp!(@choices_or $ch),
+                last: $crate::clasp!(@is_last $pm),
+                trailing: $crate::clasp!(@is_trailing $pm),
+            },
+            help: $help,
+            heading: $crate::clasp!(@head_opt $hd),
+            global: $g,
+            hidden: $hid,
+            allow_hyphen: $hyp,
+        }
+    };
+    (@emit_spec $g:literal (pos_var $field:ident $ty:ty [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        $crate::Spec {
+            short: None,
+            long: None,
+            aliases: &[],
+            kind: $crate::ArgKind::Pos {
+                value_name: $crate::clasp!(@vname_or $vn $field),
+                env: $crate::clasp!(@env_opt $env),
+                required: false,
+                variadic: true,
+                possible_values: $crate::clasp!(@choices_or $ch),
+                last: $crate::clasp!(@is_last $pm),
+                trailing: $crate::clasp!(@is_trailing $pm),
+            },
+            help: $help,
+            heading: $crate::clasp!(@head_opt $hd),
+            global: $g,
+            hidden: $hid,
+            allow_hyphen: $hyp,
+        }
+    };
+    (@emit_spec $g:literal (pos_req $field:ident $ty:ty [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        $crate::Spec {
+            short: None,
+            long: None,
+            aliases: &[],
+            kind: $crate::ArgKind::Pos {
+                value_name: $crate::clasp!(@vname_or $vn $field),
+                env: $crate::clasp!(@env_opt $env),
+                required: true,
+                variadic: false,
+                possible_values: $crate::clasp!(@choices_or $ch),
+                last: $crate::clasp!(@is_last $pm),
+                trailing: $crate::clasp!(@is_trailing $pm),
+            },
+            help: $help,
+            heading: $crate::clasp!(@head_opt $hd),
+            global: $g,
+            hidden: $hid,
+            allow_hyphen: $hyp,
+        }
+    };
+
+    (@slot_local (flag $field:ident ($($fl:tt)+) $mods:tt $help:literal)) => { let mut $field: $crate::Slot<bool> = $crate::Slot::new(false); };
+    (@slot_local (count $field:ident $ty:ty ($($fl:tt)+) $mods:tt $help:literal)) => { let mut $field: $crate::Slot<$ty> = $crate::Slot::new(<$ty as $crate::CountInt>::zero()); };
+    (@slot_local (toggle $field:ident ($($fl:tt)+) ($def:expr) $mods:tt $help:literal)) => { let mut $field: $crate::Slot<Option<bool>> = $crate::Slot::new(None); };
+    (@slot_local (opt_opt $field:ident $ty:ty ($($fl:tt)+) $mods:tt $help:literal)) => { let mut $field: $crate::Slot<Option<$ty>> = $crate::Slot::new(None); };
+    (@slot_local (opt_vec $field:ident $ty:ty ($($fl:tt)+) $mods:tt $help:literal)) => { let mut $field: $crate::Slot<Vec<$ty>> = $crate::Slot::new(Vec::new()); };
+    (@slot_local (opt_def $field:ident $ty:ty ($($fl:tt)+) ($def:expr) $mods:tt $help:literal)) => { let mut $field: $crate::Slot<Option<$ty>> = $crate::Slot::new(None); };
+    (@slot_local (opt_req $field:ident $ty:ty ($($fl:tt)+) $mods:tt $help:literal)) => { let mut $field: $crate::Slot<Option<$ty>> = $crate::Slot::new(None); };
+    (@slot_local (pos_opt $field:ident $ty:ty $mods:tt $help:literal)) => { let mut $field: $crate::Slot<Option<$ty>> = $crate::Slot::new(None); };
+    (@slot_local (pos_var $field:ident $ty:ty $mods:tt $help:literal)) => { let mut $field: $crate::Slot<Vec<$ty>> = $crate::Slot::new(Vec::new()); };
+    (@slot_local (pos_req $field:ident $ty:ty $mods:tt $help:literal)) => { let mut $field: $crate::Slot<Option<$ty>> = $crate::Slot::new(None); };
+
+    (@value_policy $ty:ty, $req:expr, $hyp:expr) => {
+        if $req {
+            $crate::ValuePolicy::RequireEquals
+        } else if $hyp {
+            $crate::ValuePolicy::AllowHyphen
+        } else if $crate::Parser::<$ty>::new().allows_negative() {
+            $crate::ValuePolicy::NegativeNumbers
+        } else {
+            $crate::ValuePolicy::Strict
+        }
+    };
+
+    (@check_choices $Owner:ident $target:expr, $ty:ty, (none), $raw:expr, $wrap:ident) => {};
+    (@check_choices $Owner:ident $target:expr, $ty:ty, (some $ch:expr), $raw:expr, $wrap:ident) => {
+        if !$crate::any_alias_eq($ch, $raw) {
+            let det = $crate::pick_detail($crate::Parser::<$ty>::new().expected_hint(), "invalid choice");
+            return Err($crate::clasp!(@err_wrap $wrap $crate::Error::new(
+                $crate::ErrorKind::InvalidValue,
+                $target,
+                det,
+                &$Owner::SPEC,
+            )));
+        }
+    };
+
+    (@push_vec_raw $Owner:ident $target:expr, $slot:expr, $ty:ty, $delim:tt, $ch:tt, $raw:expr, $wrap:ident) => {
+        $crate::clasp!(@push_vec_raw_inner $Owner $target, $slot, $ty, $delim, $ch, $raw, $wrap);
+    };
+    (@push_vec_raw_inner $Owner:ident $target:expr, $slot:expr, $ty:ty, (delim $d:literal), $ch:tt, $raw:expr, $wrap:ident) => {
+        let mut sp = $crate::SplitByte::new($raw, $crate::delim_byte($d));
+        for _ in 0..($raw.len() + 1) {
+            let Some(part) = sp.next_part() else {
+                break;
+            };
+            $crate::clasp!(@check_choices $Owner $target, $ty, $ch, part, $wrap);
+            let Some(parsed) = $crate::Parser::<$ty>::new().parse_val(part) else {
+                let det = $crate::pick_detail($crate::Parser::<$ty>::new().expected_hint(), stringify!($ty));
+                return Err($crate::clasp!(@err_wrap $wrap $crate::Error::new($crate::ErrorKind::InvalidValue, $target, det, &$Owner::SPEC)));
+            };
+            $slot.val.push(parsed);
+        }
+        $slot.seen = true;
+    };
+    (@push_vec_raw_inner $Owner:ident $target:expr, $slot:expr, $ty:ty, (nodelim), $ch:tt, $raw:expr, $wrap:ident) => {
+        $crate::clasp!(@check_choices $Owner $target, $ty, $ch, $raw, $wrap);
+        let Some(parsed) = $crate::Parser::<$ty>::new().parse_val($raw) else {
+            let det = $crate::pick_detail($crate::Parser::<$ty>::new().expected_hint(), stringify!($ty));
+            return Err($crate::clasp!(@err_wrap $wrap $crate::Error::new($crate::ErrorKind::InvalidValue, $target, det, &$Owner::SPEC)));
+        };
+        $slot.val.push(parsed);
+        $slot.seen = true;
+    };
+
+    (@err_wrap plain $e:expr) => { $e };
+    (@err_wrap outcome $e:expr) => { $crate::Outcome::Error($e) };
+
+    (@take_single_opt $Owner:ident $app_ovr:ident $target:expr, $slot:expr, $lex:ident, $ty:ty, $ovr:expr, $req:expr, $hyp:expr, (some $dm:expr), $ch:tt, $wrap:ident) => {
+        if !$app_ovr && !$ovr && $slot.seen {
+            return Err($crate::clasp!(@err_wrap $wrap $crate::Error::new($crate::ErrorKind::DuplicateArg, $target, "", &$Owner::SPEC)));
+        }
+        let pol = $crate::clasp!(@value_policy $ty, $req, $hyp);
+        match $lex.take_value_with(pol) {
+            Some(raw) => {
+                $crate::clasp!(@check_choices $Owner $target, $ty, $ch, raw, $wrap);
+                let Some(parsed) = $crate::Parser::<$ty>::new().parse_val(raw) else {
+                    let det = $crate::pick_detail($crate::Parser::<$ty>::new().expected_hint(), stringify!($ty));
+                    return Err($crate::clasp!(@err_wrap $wrap $crate::Error::new($crate::ErrorKind::InvalidValue, $target, det, &$Owner::SPEC)));
+                };
+                $slot.val = Some(parsed);
+            }
+            None => {
+                $slot.val = Some($dm);
+            }
+        }
+        $slot.seen = true;
+    };
+    (@take_single_opt $Owner:ident $app_ovr:ident $target:expr, $slot:expr, $lex:ident, $ty:ty, $ovr:expr, $req:expr, $hyp:expr, (none), $ch:tt, $wrap:ident) => {
+        if !$app_ovr && !$ovr && $slot.seen {
+            return Err($crate::clasp!(@err_wrap $wrap $crate::Error::new($crate::ErrorKind::DuplicateArg, $target, "", &$Owner::SPEC)));
+        }
+        let pol = $crate::clasp!(@value_policy $ty, $req, $hyp);
+        let Some(raw) = $lex.take_value_with(pol) else {
+            let ek = if $req { $crate::ErrorKind::RequiresEquals } else { $crate::ErrorKind::MissingValue };
+            return Err($crate::clasp!(@err_wrap $wrap $crate::Error::new(ek, $target, "", &$Owner::SPEC)));
+        };
+        $crate::clasp!(@check_choices $Owner $target, $ty, $ch, raw, $wrap);
+        let Some(parsed) = $crate::Parser::<$ty>::new().parse_val(raw) else {
+            let det = $crate::pick_detail($crate::Parser::<$ty>::new().expected_hint(), stringify!($ty));
+            return Err($crate::clasp!(@err_wrap $wrap $crate::Error::new($crate::ErrorKind::InvalidValue, $target, det, &$Owner::SPEC)));
+        };
+        $slot.val = Some(parsed);
+        $slot.seen = true;
+    };
+
+    (@take_vec_opt $Owner:ident $target:expr, $slot:expr, $lex:ident, $ty:ty, $delim:tt, $req:expr, $hyp:expr, (some $dm:expr), $ch:tt, $wrap:ident) => {
+        let pol = $crate::clasp!(@value_policy $ty, $req, $hyp);
+        match $lex.take_value_with(pol) {
+            Some(raw) => {
+                $crate::clasp!(@push_vec_raw $Owner $target, $slot, $ty, $delim, $ch, raw, $wrap);
+            }
+            None => {
+                $slot.val.push($dm);
+                $slot.seen = true;
+            }
+        }
+    };
+    (@take_vec_opt $Owner:ident $target:expr, $slot:expr, $lex:ident, $ty:ty, $delim:tt, $req:expr, $hyp:expr, (none), $ch:tt, $wrap:ident) => {
+        let pol = $crate::clasp!(@value_policy $ty, $req, $hyp);
+        let Some(raw) = $lex.take_value_with(pol) else {
+            let ek = if $req { $crate::ErrorKind::RequiresEquals } else { $crate::ErrorKind::MissingValue };
+            return Err($crate::clasp!(@err_wrap $wrap $crate::Error::new(ek, $target, "", &$Owner::SPEC)));
+        };
+        $crate::clasp!(@push_vec_raw $Owner $target, $slot, $ty, $delim, $ch, raw, $wrap);
+    };
+
+    (@match_short_global $Owner:ident $app_ovr:ident $self:ident $b:ident $lex:ident (flag $field:ident ($($fl:tt)+) [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $crate::short_eq($crate::clasp!(@flag_short $($fl)+), $b) {
+            if let Some(v) = $lex.reject_attached() {
+                return Err($crate::Error::new($crate::ErrorKind::UnexpectedValue, v, "", &$Owner::SPEC));
+            }
+            if !$app_ovr && !$ovr && $self.$field.seen {
+                return Err($crate::Error::new($crate::ErrorKind::DuplicateArg, stringify!($field).as_bytes(), "", &$Owner::SPEC));
+            }
+            $self.$field.val = true;
+            $self.$field.seen = true;
+            return Ok(true);
+        }
+    };
+    (@match_short_global $Owner:ident $app_ovr:ident $self:ident $b:ident $lex:ident (count $field:ident $ty:ty ($($fl:tt)+) $mods:tt $help:literal)) => {
+        if $crate::short_eq($crate::clasp!(@flag_short $($fl)+), $b) {
+            if let Some(v) = $lex.reject_attached() {
+                return Err($crate::Error::new($crate::ErrorKind::UnexpectedValue, v, "", &$Owner::SPEC));
+            }
+            $self.$field.val = $crate::CountInt::bump($self.$field.val);
+            $self.$field.seen = true;
+            return Ok(true);
+        }
+    };
+    (@match_short_global $Owner:ident $app_ovr:ident $self:ident $b:ident $lex:ident (toggle $field:ident ($($fl:tt)+) ($def:expr) $mods:tt $help:literal)) => {
+        if $crate::short_eq($crate::clasp!(@toggle_short $($fl)+), $b) {
+            if let Some(v) = $lex.reject_attached() {
+                return Err($crate::Error::new($crate::ErrorKind::UnexpectedValue, v, "", &$Owner::SPEC));
+            }
+            $self.$field.val = Some(true);
+            $self.$field.seen = true;
+            return Ok(true);
+        }
+    };
+    (@match_short_global $Owner:ident $app_ovr:ident $self:ident $b:ident $lex:ident (opt_vec $field:ident $ty:ty ($($fl:tt)+) [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $crate::short_eq($crate::clasp!(@flag_short $($fl)+), $b) {
+            $crate::clasp!(@take_vec_opt $Owner stringify!($field).as_bytes(), $self.$field, $lex, $ty, $delim, $req, $hyp, $dm, $ch, plain);
+            return Ok(true);
+        }
+    };
+    (@match_short_global $Owner:ident $app_ovr:ident $self:ident $b:ident $lex:ident (opt_opt $field:ident $ty:ty ($($fl:tt)+) [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $crate::short_eq($crate::clasp!(@flag_short $($fl)+), $b) {
+            $crate::clasp!(@take_single_opt $Owner $app_ovr stringify!($field).as_bytes(), $self.$field, $lex, $ty, $ovr, $req, $hyp, $dm, $ch, plain);
+            return Ok(true);
+        }
+    };
+    (@match_short_global $Owner:ident $app_ovr:ident $self:ident $b:ident $lex:ident (opt_def $field:ident $ty:ty ($($fl:tt)+) ($def:expr) [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $crate::short_eq($crate::clasp!(@flag_short $($fl)+), $b) {
+            $crate::clasp!(@take_single_opt $Owner $app_ovr stringify!($field).as_bytes(), $self.$field, $lex, $ty, $ovr, $req, $hyp, $dm, $ch, plain);
+            return Ok(true);
+        }
+    };
+    (@match_short_global $Owner:ident $app_ovr:ident $self:ident $b:ident $lex:ident (opt_req $field:ident $ty:ty ($($fl:tt)+) [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $crate::short_eq($crate::clasp!(@flag_short $($fl)+), $b) {
+            $crate::clasp!(@take_single_opt $Owner $app_ovr stringify!($field).as_bytes(), $self.$field, $lex, $ty, $ovr, $req, $hyp, $dm, $ch, plain);
+            return Ok(true);
+        }
+    };
+
+    (@match_long_global $Owner:ident $app_ovr:ident $self:ident $name:ident $lex:ident (flag $field:ident ($($fl:tt)+) [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $crate::long_eq($crate::clasp!(@flag_long $($fl)+), $name) || $crate::any_alias_eq(&[$($al),*], $name) {
+            if let Some(v) = $lex.reject_attached() {
+                return Err($crate::Error::new($crate::ErrorKind::UnexpectedValue, v, "", &$Owner::SPEC));
+            }
+            if !$app_ovr && !$ovr && $self.$field.seen {
+                return Err($crate::Error::new($crate::ErrorKind::DuplicateArg, $name, "", &$Owner::SPEC));
+            }
+            $self.$field.val = true;
+            $self.$field.seen = true;
+            return Ok(true);
+        }
+    };
+    (@match_long_global $Owner:ident $app_ovr:ident $self:ident $name:ident $lex:ident (count $field:ident $ty:ty ($($fl:tt)+) [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $crate::long_eq($crate::clasp!(@flag_long $($fl)+), $name) || $crate::any_alias_eq(&[$($al),*], $name) {
+            if let Some(v) = $lex.reject_attached() {
+                return Err($crate::Error::new($crate::ErrorKind::UnexpectedValue, v, "", &$Owner::SPEC));
+            }
+            $self.$field.val = $crate::CountInt::bump($self.$field.val);
+            $self.$field.seen = true;
+            return Ok(true);
+        }
+    };
+    (@match_long_global $Owner:ident $app_ovr:ident $self:ident $name:ident $lex:ident (toggle $field:ident ($($fl:tt)+) ($def:expr) [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $crate::bytes_eq($crate::clasp!(@toggle_pos $($fl)+).as_bytes(), $name) || $crate::any_alias_eq(&[$($al),*], $name) {
+            if let Some(v) = $lex.reject_attached() {
+                return Err($crate::Error::new($crate::ErrorKind::UnexpectedValue, v, "", &$Owner::SPEC));
+            }
+            $self.$field.val = Some(true);
+            $self.$field.seen = true;
+            return Ok(true);
+        }
+        if $crate::bytes_eq($crate::clasp!(@toggle_neg $($fl)+).as_bytes(), $name) {
+            if let Some(v) = $lex.reject_attached() {
+                return Err($crate::Error::new($crate::ErrorKind::UnexpectedValue, v, "", &$Owner::SPEC));
+            }
+            $self.$field.val = Some(false);
+            $self.$field.seen = true;
+            return Ok(true);
+        }
+    };
+    (@match_long_global $Owner:ident $app_ovr:ident $self:ident $name:ident $lex:ident (opt_vec $field:ident $ty:ty ($($fl:tt)+) [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $crate::long_eq($crate::clasp!(@flag_long $($fl)+), $name) || $crate::any_alias_eq(&[$($al),*], $name) {
+            $crate::clasp!(@take_vec_opt $Owner $name, $self.$field, $lex, $ty, $delim, $req, $hyp, $dm, $ch, plain);
+            return Ok(true);
+        }
+    };
+    (@match_long_global $Owner:ident $app_ovr:ident $self:ident $name:ident $lex:ident (opt_opt $field:ident $ty:ty ($($fl:tt)+) [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $crate::long_eq($crate::clasp!(@flag_long $($fl)+), $name) || $crate::any_alias_eq(&[$($al),*], $name) {
+            $crate::clasp!(@take_single_opt $Owner $app_ovr $name, $self.$field, $lex, $ty, $ovr, $req, $hyp, $dm, $ch, plain);
+            return Ok(true);
+        }
+    };
+    (@match_long_global $Owner:ident $app_ovr:ident $self:ident $name:ident $lex:ident (opt_def $field:ident $ty:ty ($($fl:tt)+) ($def:expr) [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $crate::long_eq($crate::clasp!(@flag_long $($fl)+), $name) || $crate::any_alias_eq(&[$($al),*], $name) {
+            $crate::clasp!(@take_single_opt $Owner $app_ovr $name, $self.$field, $lex, $ty, $ovr, $req, $hyp, $dm, $ch, plain);
+            return Ok(true);
+        }
+    };
+    (@match_long_global $Owner:ident $app_ovr:ident $self:ident $name:ident $lex:ident (opt_req $field:ident $ty:ty ($($fl:tt)+) [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $crate::long_eq($crate::clasp!(@flag_long $($fl)+), $name) || $crate::any_alias_eq(&[$($al),*], $name) {
+            $crate::clasp!(@take_single_opt $Owner $app_ovr $name, $self.$field, $lex, $ty, $ovr, $req, $hyp, $dm, $ch, plain);
+            return Ok(true);
+        }
+    };
+
+    (@match_short_local $Owner:ident $app_ovr:ident $handled:ident $b:ident $lex:ident (flag $field:ident ($($fl:tt)+) [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $crate::short_eq($crate::clasp!(@flag_short $($fl)+), $b) {
+            if let Some(v) = $lex.reject_attached() {
+                return Err($crate::Outcome::Error($crate::Error::new($crate::ErrorKind::UnexpectedValue, v, "", &$Owner::SPEC)));
+            }
+            if !$app_ovr && !$ovr && $field.seen {
+                return Err($crate::Outcome::Error($crate::Error::new($crate::ErrorKind::DuplicateArg, stringify!($field).as_bytes(), "", &$Owner::SPEC)));
+            }
+            $field.val = true;
+            $field.seen = true;
+            $handled = true;
+        }
+    };
+    (@match_short_local $Owner:ident $app_ovr:ident $handled:ident $b:ident $lex:ident (count $field:ident $ty:ty ($($fl:tt)+) $mods:tt $help:literal)) => {
+        if $crate::short_eq($crate::clasp!(@flag_short $($fl)+), $b) {
+            if let Some(v) = $lex.reject_attached() {
+                return Err($crate::Outcome::Error($crate::Error::new($crate::ErrorKind::UnexpectedValue, v, "", &$Owner::SPEC)));
+            }
+            $field.val = $crate::CountInt::bump($field.val);
+            $field.seen = true;
+            $handled = true;
+        }
+    };
+    (@match_short_local $Owner:ident $app_ovr:ident $handled:ident $b:ident $lex:ident (toggle $field:ident ($($fl:tt)+) ($def:expr) $mods:tt $help:literal)) => {
+        if $crate::short_eq($crate::clasp!(@toggle_short $($fl)+), $b) {
+            if let Some(v) = $lex.reject_attached() {
+                return Err($crate::Outcome::Error($crate::Error::new($crate::ErrorKind::UnexpectedValue, v, "", &$Owner::SPEC)));
+            }
+            $field.val = Some(true);
+            $field.seen = true;
+            $handled = true;
+        }
+    };
+    (@match_short_local $Owner:ident $app_ovr:ident $handled:ident $b:ident $lex:ident (opt_vec $field:ident $ty:ty ($($fl:tt)+) [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $crate::short_eq($crate::clasp!(@flag_short $($fl)+), $b) {
+            $crate::clasp!(@take_vec_opt $Owner stringify!($field).as_bytes(), $field, $lex, $ty, $delim, $req, $hyp, $dm, $ch, outcome);
+            $handled = true;
+        }
+    };
+    (@match_short_local $Owner:ident $app_ovr:ident $handled:ident $b:ident $lex:ident (opt_opt $field:ident $ty:ty ($($fl:tt)+) [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $crate::short_eq($crate::clasp!(@flag_short $($fl)+), $b) {
+            $crate::clasp!(@take_single_opt $Owner $app_ovr stringify!($field).as_bytes(), $field, $lex, $ty, $ovr, $req, $hyp, $dm, $ch, outcome);
+            $handled = true;
+        }
+    };
+    (@match_short_local $Owner:ident $app_ovr:ident $handled:ident $b:ident $lex:ident (opt_def $field:ident $ty:ty ($($fl:tt)+) ($def:expr) [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $crate::short_eq($crate::clasp!(@flag_short $($fl)+), $b) {
+            $crate::clasp!(@take_single_opt $Owner $app_ovr stringify!($field).as_bytes(), $field, $lex, $ty, $ovr, $req, $hyp, $dm, $ch, outcome);
+            $handled = true;
+        }
+    };
+    (@match_short_local $Owner:ident $app_ovr:ident $handled:ident $b:ident $lex:ident (opt_req $field:ident $ty:ty ($($fl:tt)+) [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $crate::short_eq($crate::clasp!(@flag_short $($fl)+), $b) {
+            $crate::clasp!(@take_single_opt $Owner $app_ovr stringify!($field).as_bytes(), $field, $lex, $ty, $ovr, $req, $hyp, $dm, $ch, outcome);
+            $handled = true;
+        }
+    };
+    (@match_short_local $Owner:ident $app_ovr:ident $handled:ident $b:ident $lex:ident (pos_opt $($rest:tt)*)) => {};
+    (@match_short_local $Owner:ident $app_ovr:ident $handled:ident $b:ident $lex:ident (pos_var $($rest:tt)*)) => {};
+    (@match_short_local $Owner:ident $app_ovr:ident $handled:ident $b:ident $lex:ident (pos_req $($rest:tt)*)) => {};
+
+    (@match_long_local $Owner:ident $app_ovr:ident $handled:ident $name:ident $lex:ident (flag $field:ident ($($fl:tt)+) [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $crate::long_eq($crate::clasp!(@flag_long $($fl)+), $name) || $crate::any_alias_eq(&[$($al),*], $name) {
+            if let Some(v) = $lex.reject_attached() {
+                return Err($crate::Outcome::Error($crate::Error::new($crate::ErrorKind::UnexpectedValue, v, "", &$Owner::SPEC)));
+            }
+            if !$app_ovr && !$ovr && $field.seen {
+                return Err($crate::Outcome::Error($crate::Error::new($crate::ErrorKind::DuplicateArg, $name, "", &$Owner::SPEC)));
+            }
+            $field.val = true;
+            $field.seen = true;
+            $handled = true;
+        }
+    };
+    (@match_long_local $Owner:ident $app_ovr:ident $handled:ident $name:ident $lex:ident (count $field:ident $ty:ty ($($fl:tt)+) [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $crate::long_eq($crate::clasp!(@flag_long $($fl)+), $name) || $crate::any_alias_eq(&[$($al),*], $name) {
+            if let Some(v) = $lex.reject_attached() {
+                return Err($crate::Outcome::Error($crate::Error::new($crate::ErrorKind::UnexpectedValue, v, "", &$Owner::SPEC)));
+            }
+            $field.val = $crate::CountInt::bump($field.val);
+            $field.seen = true;
+            $handled = true;
+        }
+    };
+    (@match_long_local $Owner:ident $app_ovr:ident $handled:ident $name:ident $lex:ident (toggle $field:ident ($($fl:tt)+) ($def:expr) [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $crate::bytes_eq($crate::clasp!(@toggle_pos $($fl)+).as_bytes(), $name) || $crate::any_alias_eq(&[$($al),*], $name) {
+            if let Some(v) = $lex.reject_attached() {
+                return Err($crate::Outcome::Error($crate::Error::new($crate::ErrorKind::UnexpectedValue, v, "", &$Owner::SPEC)));
+            }
+            $field.val = Some(true);
+            $field.seen = true;
+            $handled = true;
+        } else if $crate::bytes_eq($crate::clasp!(@toggle_neg $($fl)+).as_bytes(), $name) {
+            if let Some(v) = $lex.reject_attached() {
+                return Err($crate::Outcome::Error($crate::Error::new($crate::ErrorKind::UnexpectedValue, v, "", &$Owner::SPEC)));
+            }
+            $field.val = Some(false);
+            $field.seen = true;
+            $handled = true;
+        }
+    };
+    (@match_long_local $Owner:ident $app_ovr:ident $handled:ident $name:ident $lex:ident (opt_vec $field:ident $ty:ty ($($fl:tt)+) [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $crate::long_eq($crate::clasp!(@flag_long $($fl)+), $name) || $crate::any_alias_eq(&[$($al),*], $name) {
+            $crate::clasp!(@take_vec_opt $Owner $name, $field, $lex, $ty, $delim, $req, $hyp, $dm, $ch, outcome);
+            $handled = true;
+        }
+    };
+    (@match_long_local $Owner:ident $app_ovr:ident $handled:ident $name:ident $lex:ident (opt_opt $field:ident $ty:ty ($($fl:tt)+) [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $crate::long_eq($crate::clasp!(@flag_long $($fl)+), $name) || $crate::any_alias_eq(&[$($al),*], $name) {
+            $crate::clasp!(@take_single_opt $Owner $app_ovr $name, $field, $lex, $ty, $ovr, $req, $hyp, $dm, $ch, outcome);
+            $handled = true;
+        }
+    };
+    (@match_long_local $Owner:ident $app_ovr:ident $handled:ident $name:ident $lex:ident (opt_def $field:ident $ty:ty ($($fl:tt)+) ($def:expr) [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $crate::long_eq($crate::clasp!(@flag_long $($fl)+), $name) || $crate::any_alias_eq(&[$($al),*], $name) {
+            $crate::clasp!(@take_single_opt $Owner $app_ovr $name, $field, $lex, $ty, $ovr, $req, $hyp, $dm, $ch, outcome);
+            $handled = true;
+        }
+    };
+    (@match_long_local $Owner:ident $app_ovr:ident $handled:ident $name:ident $lex:ident (opt_req $field:ident $ty:ty ($($fl:tt)+) [env = $env:tt, delim = $delim:tt, aliases = [$($al:literal),*], vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $crate::long_eq($crate::clasp!(@flag_long $($fl)+), $name) || $crate::any_alias_eq(&[$($al),*], $name) {
+            $crate::clasp!(@take_single_opt $Owner $app_ovr $name, $field, $lex, $ty, $ovr, $req, $hyp, $dm, $ch, outcome);
+            $handled = true;
+        }
+    };
+    (@match_long_local $Owner:ident $app_ovr:ident $handled:ident $name:ident $lex:ident (pos_opt $($rest:tt)*)) => {};
+    (@match_long_local $Owner:ident $app_ovr:ident $handled:ident $name:ident $lex:ident (pos_var $($rest:tt)*)) => {};
+    (@match_long_local $Owner:ident $app_ovr:ident $handled:ident $name:ident $lex:ident (pos_req $($rest:tt)*)) => {};
+
+    (@pos_hyphen_caps $neg:ident $any:ident $cur:ident $idx:ident (pos_req $field:ident $ty:ty [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = (last)] $help:literal)) => {};
+    (@pos_hyphen_caps $neg:ident $any:ident $cur:ident $idx:ident (pos_opt $field:ident $ty:ty [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = (last)] $help:literal)) => {};
+    (@pos_hyphen_caps $neg:ident $any:ident $cur:ident $idx:ident (pos_var $field:ident $ty:ty [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = (last)] $help:literal)) => {};
+    (@pos_hyphen_caps $neg:ident $any:ident $cur:ident $idx:ident (pos_req $field:ident $ty:ty [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $idx == $cur {
+            if $crate::Parser::<$ty>::new().allows_negative() { $neg = true; }
+            if $hyp { $any = true; }
+        }
+        $cur = $cur.saturating_add(1);
+    };
+    (@pos_hyphen_caps $neg:ident $any:ident $cur:ident $idx:ident (pos_opt $field:ident $ty:ty [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $idx == $cur {
+            if $crate::Parser::<$ty>::new().allows_negative() { $neg = true; }
+            if $hyp { $any = true; }
+        }
+        $cur = $cur.saturating_add(1);
+    };
+    (@pos_hyphen_caps $neg:ident $any:ident $cur:ident $idx:ident (pos_var $field:ident $ty:ty [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if $idx >= $cur {
+            if $crate::Parser::<$ty>::new().allows_negative() { $neg = true; }
+            if $hyp { $any = true; }
+        }
+    };
+    (@pos_hyphen_caps $neg:ident $any:ident $cur:ident $idx:ident ($tag:ident $($rest:tt)*)) => {};
+
+    (@mark_has_last $flag:ident (pos_req $field:ident $ty:ty [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = (last)] $help:literal)) => {
+        $flag = true;
+    };
+    (@mark_has_last $flag:ident (pos_opt $field:ident $ty:ty [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = (last)] $help:literal)) => {
+        $flag = true;
+    };
+    (@mark_has_last $flag:ident (pos_var $field:ident $ty:ty [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = (last)] $help:literal)) => {
+        $flag = true;
+    };
+    (@mark_has_last $flag:ident ($tag:ident $($rest:tt)*)) => {};
+
+    (@match_pos_last $Owner:ident $consumed:ident $val:ident (pos_var $field:ident $ty:ty [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = (last)] $help:literal)) => {
+        if !$consumed {
+            $crate::clasp!(@push_vec_raw $Owner stringify!($field).as_bytes(), $field, $ty, $delim, $ch, $val, outcome);
+            $consumed = true;
+        }
+    };
+    (@match_pos_last $Owner:ident $consumed:ident $val:ident (pos_opt $field:ident $ty:ty [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = (last)] $help:literal)) => {
+        if !$consumed && !$field.seen {
+            $crate::clasp!(@check_choices $Owner stringify!($field).as_bytes(), $ty, $ch, $val, outcome);
+            let Some(parsed) = $crate::Parser::<$ty>::new().parse_val($val) else {
+                let det = $crate::pick_detail($crate::Parser::<$ty>::new().expected_hint(), stringify!($ty));
+                return Err($crate::Outcome::Error($crate::Error::new($crate::ErrorKind::InvalidValue, stringify!($field).as_bytes(), det, &$Owner::SPEC)));
+            };
+            $field.val = Some(parsed);
+            $field.seen = true;
+            $consumed = true;
+        }
+    };
+    (@match_pos_last $Owner:ident $consumed:ident $val:ident (pos_req $field:ident $ty:ty [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = (last)] $help:literal)) => {
+        if !$consumed && !$field.seen {
+            $crate::clasp!(@check_choices $Owner stringify!($field).as_bytes(), $ty, $ch, $val, outcome);
+            let Some(parsed) = $crate::Parser::<$ty>::new().parse_val($val) else {
+                let det = $crate::pick_detail($crate::Parser::<$ty>::new().expected_hint(), stringify!($ty));
+                return Err($crate::Outcome::Error($crate::Error::new($crate::ErrorKind::InvalidValue, stringify!($field).as_bytes(), det, &$Owner::SPEC)));
+            };
+            $field.val = Some(parsed);
+            $field.seen = true;
+            $consumed = true;
+        }
+    };
+    (@match_pos_last $Owner:ident $consumed:ident $val:ident ($tag:ident $($rest:tt)*)) => {};
+
+    (@match_pos_normal $Owner:ident $consumed:ident $cur:ident $idx:ident $val:ident $lex:ident (pos_req $field:ident $ty:ty [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = (last)] $help:literal)) => {};
+    (@match_pos_normal $Owner:ident $consumed:ident $cur:ident $idx:ident $val:ident $lex:ident (pos_opt $field:ident $ty:ty [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = (last)] $help:literal)) => {};
+    (@match_pos_normal $Owner:ident $consumed:ident $cur:ident $idx:ident $val:ident $lex:ident (pos_var $field:ident $ty:ty [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = (last)] $help:literal)) => {};
+    (@match_pos_normal $Owner:ident $consumed:ident $cur:ident $idx:ident $val:ident $lex:ident (pos_req $field:ident $ty:ty [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if !$consumed && $idx == $cur {
+            $crate::clasp!(@check_choices $Owner stringify!($field).as_bytes(), $ty, $ch, $val, outcome);
+            let Some(parsed) = $crate::Parser::<$ty>::new().parse_val($val) else {
+                let det = $crate::pick_detail($crate::Parser::<$ty>::new().expected_hint(), stringify!($ty));
+                return Err($crate::Outcome::Error($crate::Error::new($crate::ErrorKind::InvalidValue, stringify!($field).as_bytes(), det, &$Owner::SPEC)));
+            };
+            $field.val = Some(parsed);
+            $field.seen = true;
+            $idx = $idx.saturating_add(1);
+            $consumed = true;
+            if $crate::clasp!(@is_trailing $pm) {
+                $lex.enter_raw();
+            }
+        }
+        $cur = $cur.saturating_add(1);
+    };
+    (@match_pos_normal $Owner:ident $consumed:ident $cur:ident $idx:ident $val:ident $lex:ident (pos_opt $field:ident $ty:ty [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if !$consumed && $idx == $cur {
+            $crate::clasp!(@check_choices $Owner stringify!($field).as_bytes(), $ty, $ch, $val, outcome);
+            let Some(parsed) = $crate::Parser::<$ty>::new().parse_val($val) else {
+                let det = $crate::pick_detail($crate::Parser::<$ty>::new().expected_hint(), stringify!($ty));
+                return Err($crate::Outcome::Error($crate::Error::new($crate::ErrorKind::InvalidValue, stringify!($field).as_bytes(), det, &$Owner::SPEC)));
+            };
+            $field.val = Some(parsed);
+            $field.seen = true;
+            $idx = $idx.saturating_add(1);
+            $consumed = true;
+            if $crate::clasp!(@is_trailing $pm) {
+                $lex.enter_raw();
+            }
+        }
+        $cur = $cur.saturating_add(1);
+    };
+    (@match_pos_normal $Owner:ident $consumed:ident $cur:ident $idx:ident $val:ident $lex:ident (pos_var $field:ident $ty:ty [env = $env:tt, delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        if !$consumed && $idx >= $cur {
+            $crate::clasp!(@push_vec_raw $Owner stringify!($field).as_bytes(), $field, $ty, $delim, $ch, $val, outcome);
+            $consumed = true;
+            if $crate::clasp!(@is_trailing $pm) {
+                $lex.enter_raw();
+            }
+        }
+    };
+    (@match_pos_normal $Owner:ident $consumed:ident $cur:ident $idx:ident $val:ident $lex:ident ($tag:ident $($rest:tt)*)) => {};
+
+    (@sub_slot_init []) => {};
+    (@sub_slot_init [$kind:ident $sfield:ident $Enum:ident $cmds:tt]) => {
+        let mut $sfield: Option<$Enum> = None;
+    };
+
+    (@sub_was_set []) => { false };
+    (@sub_was_set [$kind:ident $sfield:ident $Enum:ident $cmds:tt]) => { $sfield.is_some() };
+
+    (@unmatched_value_kind []) => { $crate::ErrorKind::UnexpectedPositional };
+    (@unmatched_value_kind [$kind:ident $sfield:ident $Enum:ident $cmds:tt]) => { $crate::ErrorKind::UnknownCommand };
+
+    (@dispatch_sub $Owner:ident $consumed:ident $val:ident $lex:ident $parent_g:ident $local_g:ident []) => {};
+    (@dispatch_sub $Owner:ident $consumed:ident $val:ident $lex:ident $parent_g:ident $local_g:ident [$kind:ident $sfield:ident $Enum:ident [$( (@cmd $Cmd:ident, $lit:literal, [$($al:literal),*], $hid:expr, $la:expr, $ah:expr, $covr:expr, $help:literal, $cbody:tt) )*]]) => {
+        $(
+            if !$consumed && ($crate::bytes_eq($val, $lit.as_bytes()) || $crate::any_alias_eq(&[$($al),*], $val)) {
+                let mut chained = $crate::ChainedGlobals {
+                    parent: $parent_g,
+                    local: &mut $local_g,
+                };
+                let parsed = $Cmd::parse_into($lex, &mut chained)?;
+                $sfield = Some($Enum::$Cmd(parsed));
+                $consumed = true;
+            }
+        )*
+    };
+
+    (@finalize_slot $Owner:ident (flag $field:ident ($($fl:tt)+) [env = (env $var:literal), $($mrest:tt)*] $help:literal)) => {
+        let $field = {
+            let (val, seen) = $field.into_parts();
+            if seen {
+                $crate::Slot { val, seen: true }
+            } else {
+                match $crate::lookup_env($var.as_bytes()) {
+                    Some(raw) => {
+                        if raw.len() == 0 {
+                            $crate::Slot { val: false, seen: false }
+                        } else {
+                            match $crate::parse_env_toggle(raw) {
+                                Some(b) => $crate::Slot { val: b, seen: b },
+                                None => {
+                                    return Err($crate::Outcome::Error($crate::Error::new(
+                                        $crate::ErrorKind::InvalidValue,
+                                        $var.as_bytes(),
+                                        "bool",
+                                        &$Owner::SPEC,
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    None => $crate::Slot { val: false, seen: false },
+                }
+            }
+        };
+    };
+    (@finalize_slot $Owner:ident (flag $field:ident ($($fl:tt)+) [env = (noenv), $($mrest:tt)*] $help:literal)) => {};
+    (@finalize_slot $Owner:ident (count $field:ident $ty:ty ($($fl:tt)+) $mods:tt $help:literal)) => {};
+    (@finalize_slot $Owner:ident (toggle $field:ident ($($fl:tt)+) ($def:expr) [env = (env $var:literal), $($mrest:tt)*] $help:literal)) => {
+        let $field = {
+            let (val, seen) = $field.into_parts();
+            match val {
+                Some(b) => $crate::Slot { val: b, seen },
+                None => match $crate::lookup_env($var.as_bytes()) {
+                    Some(raw) => {
+                        if raw.len() == 0 {
+                            $crate::Slot { val: $def, seen: false }
+                        } else {
+                            match $crate::parse_env_toggle(raw) {
+                                Some(b) => $crate::Slot { val: b, seen: true },
+                                None => {
+                                    return Err($crate::Outcome::Error($crate::Error::new(
+                                        $crate::ErrorKind::InvalidValue,
+                                        $var.as_bytes(),
+                                        "bool",
+                                        &$Owner::SPEC,
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    None => $crate::Slot { val: $def, seen: false },
+                },
+            }
+        };
+    };
+    (@finalize_slot $Owner:ident (toggle $field:ident ($($fl:tt)+) ($def:expr) [env = (noenv), $($mrest:tt)*] $help:literal)) => {
+        let $field = {
+            let (val, seen) = $field.into_parts();
+            let resolved = match val {
+                Some(b) => b,
+                None => $def,
+            };
+            $crate::Slot { val: resolved, seen }
+        };
+    };
+    (@finalize_slot $Owner:ident (opt_opt $field:ident $ty:ty ($($fl:tt)+) [env = (env $var:literal), delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        let $field = {
+            let (val, seen) = $field.into_parts();
+            match val {
+                Some(v) => $crate::Slot { val: Some(v), seen },
+                None => match $crate::lookup_env($var.as_bytes()) {
+                    Some(raw) => {
+                        $crate::clasp!(@check_choices $Owner $var.as_bytes(), $ty, $ch, raw, outcome);
+                        let Some(parsed) = $crate::Parser::<$ty>::new().parse_val(raw) else {
+                            let det = $crate::pick_detail($crate::Parser::<$ty>::new().expected_hint(), stringify!($ty));
+                            return Err($crate::Outcome::Error($crate::Error::new(
+                                $crate::ErrorKind::InvalidValue,
+                                $var.as_bytes(),
+                                det,
+                                &$Owner::SPEC,
+                            )));
+                        };
+                        $crate::Slot { val: Some(parsed), seen: true }
+                    }
+                    None => $crate::Slot { val: None, seen: false },
+                },
+            }
+        };
+    };
+    (@finalize_slot $Owner:ident (opt_opt $field:ident $ty:ty ($($fl:tt)+) [env = (noenv), $($mrest:tt)*] $help:literal)) => {};
+    (@finalize_slot $Owner:ident (opt_vec $field:ident $ty:ty ($($fl:tt)+) [env = (env $var:literal), delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        let mut $field = $field;
+        if !$field.seen {
+            if let Some(raw) = $crate::lookup_env($var.as_bytes()) {
+                if raw.len() > 0 {
+                    $crate::clasp!(@push_vec_raw $Owner $var.as_bytes(), $field, $ty, $delim, $ch, raw, outcome);
+                }
+            }
+        }
+    };
+    (@finalize_slot $Owner:ident (opt_vec $field:ident $ty:ty ($($fl:tt)+) [env = (noenv), $($mrest:tt)*] $help:literal)) => {};
+    (@finalize_slot $Owner:ident (opt_def $field:ident $ty:ty ($($fl:tt)+) ($def:expr) [env = (env $var:literal), delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        let $field = {
+            let (val, seen) = $field.into_parts();
+            match val {
+                Some(v) => $crate::Slot { val: v, seen },
+                None => match $crate::lookup_env($var.as_bytes()) {
+                    Some(raw) => {
+                        $crate::clasp!(@check_choices $Owner $var.as_bytes(), $ty, $ch, raw, outcome);
+                        let Some(parsed) = $crate::Parser::<$ty>::new().parse_val(raw) else {
+                            let det = $crate::pick_detail($crate::Parser::<$ty>::new().expected_hint(), stringify!($ty));
+                            return Err($crate::Outcome::Error($crate::Error::new(
+                                $crate::ErrorKind::InvalidValue,
+                                $var.as_bytes(),
+                                det,
+                                &$Owner::SPEC,
+                            )));
+                        };
+                        $crate::Slot { val: parsed, seen: true }
+                    }
+                    None => $crate::Slot { val: $def, seen: false },
+                },
+            }
+        };
+    };
+    (@finalize_slot $Owner:ident (opt_def $field:ident $ty:ty ($($fl:tt)+) ($def:expr) [env = (noenv), $($mrest:tt)*] $help:literal)) => {
+        let $field = {
+            let (val, seen) = $field.into_parts();
+            let resolved = match val {
+                Some(v) => v,
+                None => $def,
+            };
+            $crate::Slot { val: resolved, seen }
+        };
+    };
+    (@finalize_slot $Owner:ident (opt_req $field:ident $ty:ty ($($fl:tt)+) [env = (env $var:literal), delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        let $field = {
+            let (val, seen) = $field.into_parts();
+            match val {
+                Some(v) => $crate::Slot { val: v, seen },
+                None => match $crate::lookup_env($var.as_bytes()) {
+                    Some(raw) => {
+                        $crate::clasp!(@check_choices $Owner $var.as_bytes(), $ty, $ch, raw, outcome);
+                        let Some(parsed) = $crate::Parser::<$ty>::new().parse_val(raw) else {
+                            let det = $crate::pick_detail($crate::Parser::<$ty>::new().expected_hint(), stringify!($ty));
+                            return Err($crate::Outcome::Error($crate::Error::new(
+                                $crate::ErrorKind::InvalidValue,
+                                $var.as_bytes(),
+                                det,
+                                &$Owner::SPEC,
+                            )));
+                        };
+                        $crate::Slot { val: parsed, seen: true }
+                    }
+                    None => {
+                        return Err($crate::Outcome::Error($crate::Error::new(
+                            $crate::ErrorKind::MissingRequired,
+                            stringify!($field).as_bytes(),
+                            "",
+                            &$Owner::SPEC,
+                        )));
+                    }
+                },
+            }
+        };
+    };
+    (@finalize_slot $Owner:ident (opt_req $field:ident $ty:ty ($($fl:tt)+) [env = (noenv), $($mrest:tt)*] $help:literal)) => {
+        let $field = {
+            let (val, seen) = $field.into_parts();
+            let Some(v) = val else {
+                return Err($crate::Outcome::Error($crate::Error::new(
+                    $crate::ErrorKind::MissingRequired,
+                    stringify!($field).as_bytes(),
+                    "",
+                    &$Owner::SPEC,
+                )));
+            };
+            $crate::Slot { val: v, seen }
+        };
+    };
+    (@finalize_slot $Owner:ident (pos_opt $field:ident $ty:ty [env = (env $var:literal), delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        let $field = {
+            let (val, seen) = $field.into_parts();
+            match val {
+                Some(v) => $crate::Slot { val: Some(v), seen },
+                None => match $crate::lookup_env($var.as_bytes()) {
+                    Some(raw) => {
+                        $crate::clasp!(@check_choices $Owner $var.as_bytes(), $ty, $ch, raw, outcome);
+                        let Some(parsed) = $crate::Parser::<$ty>::new().parse_val(raw) else {
+                            let det = $crate::pick_detail($crate::Parser::<$ty>::new().expected_hint(), stringify!($ty));
+                            return Err($crate::Outcome::Error($crate::Error::new(
+                                $crate::ErrorKind::InvalidValue,
+                                $var.as_bytes(),
+                                det,
+                                &$Owner::SPEC,
+                            )));
+                        };
+                        $crate::Slot { val: Some(parsed), seen: true }
+                    }
+                    None => $crate::Slot { val: None, seen: false },
+                },
+            }
+        };
+    };
+    (@finalize_slot $Owner:ident (pos_opt $field:ident $ty:ty [env = (noenv), $($mrest:tt)*] $help:literal)) => {};
+    (@finalize_slot $Owner:ident (pos_var $field:ident $ty:ty [env = (env $var:literal), delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        let mut $field = $field;
+        if !$field.seen {
+            if let Some(raw) = $crate::lookup_env($var.as_bytes()) {
+                if raw.len() > 0 {
+                    $crate::clasp!(@push_vec_raw $Owner $var.as_bytes(), $field, $ty, $delim, $ch, raw, outcome);
+                }
+            }
+        }
+    };
+    (@finalize_slot $Owner:ident (pos_var $field:ident $ty:ty [env = (noenv), $($mrest:tt)*] $help:literal)) => {};
+    (@finalize_slot $Owner:ident (pos_req $field:ident $ty:ty [env = (env $var:literal), delim = $delim:tt, aliases = $al:tt, vname = $vn:tt, heading = $hd:tt, hidden = $hid:expr, hyphen = $hyp:expr, overrides = $ovr:expr, req_eq = $req:expr, def_miss = $dm:tt, def_disp = $dd:tt, choices = $ch:tt, pos_mode = $pm:tt] $help:literal)) => {
+        let $field = {
+            let (val, seen) = $field.into_parts();
+            match val {
+                Some(v) => $crate::Slot { val: v, seen },
+                None => match $crate::lookup_env($var.as_bytes()) {
+                    Some(raw) => {
+                        $crate::clasp!(@check_choices $Owner $var.as_bytes(), $ty, $ch, raw, outcome);
+                        let Some(parsed) = $crate::Parser::<$ty>::new().parse_val(raw) else {
+                            let det = $crate::pick_detail($crate::Parser::<$ty>::new().expected_hint(), stringify!($ty));
+                            return Err($crate::Outcome::Error($crate::Error::new(
+                                $crate::ErrorKind::InvalidValue,
+                                $var.as_bytes(),
+                                det,
+                                &$Owner::SPEC,
+                            )));
+                        };
+                        $crate::Slot { val: parsed, seen: true }
+                    }
+                    None => {
+                        return Err($crate::Outcome::Error($crate::Error::new(
+                            $crate::ErrorKind::MissingRequired,
+                            stringify!($field).as_bytes(),
+                            "",
+                            &$Owner::SPEC,
+                        )));
+                    }
+                },
+            }
+        };
+    };
+    (@finalize_slot $Owner:ident (pos_req $field:ident $ty:ty [env = (noenv), $($mrest:tt)*] $help:literal)) => {
+        let $field = {
+            let (val, seen) = $field.into_parts();
+            let Some(v) = val else {
+                return Err($crate::Outcome::Error($crate::Error::new(
+                    $crate::ErrorKind::MissingRequired,
+                    stringify!($field).as_bytes(),
+                    "",
+                    &$Owner::SPEC,
+                )));
+            };
+            $crate::Slot { val: v, seen }
+        };
+    };
+
+    (@check_rules $Owner:ident []) => {};
+    (@check_rules $Owner:ident [conflicts($a:ident, $b:ident) ; $($rest:tt)*]) => {
+        if $a.seen && $b.seen {
+            return Err($crate::Outcome::Error($crate::Error::new(
+                $crate::ErrorKind::Conflict,
+                b"",
+                concat!(stringify!($a), ", ", stringify!($b)),
+                &$Owner::SPEC,
+            )));
+        }
+        $crate::clasp!(@check_rules $Owner [$($rest)*]);
+    };
+    (@check_rules $Owner:ident [needs($a:ident, $b:ident) ; $($rest:tt)*]) => {
+        if $a.seen && !$b.seen {
+            return Err($crate::Outcome::Error($crate::Error::new(
+                $crate::ErrorKind::Needs,
+                b"",
+                concat!(stringify!($a), " -> ", stringify!($b)),
+                &$Owner::SPEC,
+            )));
+        }
+        $crate::clasp!(@check_rules $Owner [$($rest)*]);
+    };
+    (@check_rules $Owner:ident [one_of($first:ident $(, $other:ident)+) ; $($rest:tt)*]) => {
+        {
+            let mut count_seen: usize = 0;
+            if $first.seen {
+                count_seen = count_seen.saturating_add(1);
+            }
+            $(
+                if $other.seen {
+                    count_seen = count_seen.saturating_add(1);
+                }
+            )*
+            if count_seen != 1 {
+                return Err($crate::Outcome::Error($crate::Error::new(
+                    $crate::ErrorKind::OneOf,
+                    b"",
+                    concat!(stringify!($first) $(, ", ", stringify!($other))*),
+                    &$Owner::SPEC,
+                )));
+            }
+        }
+        $crate::clasp!(@check_rules $Owner [$($rest)*]);
+    };
+    (@check_rules $Owner:ident [any_of($first:ident $(, $other:ident)+) ; $($rest:tt)*]) => {
+        if !($first.seen $(|| $other.seen)*) {
+            return Err($crate::Outcome::Error($crate::Error::new(
+                $crate::ErrorKind::AnyOf,
+                b"",
+                concat!(stringify!($first) $(, ", ", stringify!($other))*),
+                &$Owner::SPEC,
+            )));
+        }
+        $crate::clasp!(@check_rules $Owner [$($rest)*]);
+    };
+
+    (@finalize_sub $Owner:ident []) => {};
+    (@finalize_sub $Owner:ident [sub_opt $sfield:ident $Enum:ident $cmds:tt]) => {};
+    (@finalize_sub $Owner:ident [sub_req $sfield:ident $Enum:ident $cmds:tt]) => {
+        let Some($sfield) = $sfield else {
+            return Err($crate::Outcome::Error($crate::Error::new(
+                $crate::ErrorKind::MissingCommand,
+                b"",
+                "",
+                &$Owner::SPEC,
+            )));
+        };
+    };
+}

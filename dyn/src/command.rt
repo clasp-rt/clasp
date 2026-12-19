@@ -1,0 +1,287 @@
+use clasp::{EnvStream, VecSink, auto_layout, write_stderr, write_stdout};
+use clasp_core::{Lexer, NoGlobals, SliceStream, bytes_eq, write_version};
+use clasp_fmt::{ColorChoice, LayoutConfig};
+use crate::engine::parse_dyn_into;
+use crate::error::{DynOutcome, write_dyn_error};
+use crate::help::write_dyn_help;
+use crate::matches::Matches;
+use crate::schema::{DynArg, DynRule};
+use std::process::exit;
+
+#[derive(Clone, Drop)]
+pub struct CommandSummary {
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub about: String,
+    pub hidden: bool,
+}
+
+impl CommandSummary {
+    pub fn new(name: &str, about: &str) -> CommandSummary {
+        CommandSummary {
+            name: String::from(name),
+            aliases: Vec::new(),
+            about: String::from(about),
+            hidden: false,
+        }
+    }
+
+    pub fn alias(mut self, name: &str) -> CommandSummary {
+        self.aliases.push(String::from(name));
+        self
+    }
+
+    pub fn hidden(mut self, yes: bool) -> CommandSummary {
+        self.hidden = yes;
+        self
+    }
+
+    pub fn matches_name(&self, raw: &[u8]) -> bool {
+        if bytes_eq(self.name.as_bytes(), raw) {
+            return true;
+        }
+        for i in 0..self.aliases.len() {
+            if bytes_eq(self.aliases[i].as_bytes(), raw) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub trait CommandLoader {
+    fn list_commands(&self) -> Vec<CommandSummary>;
+    fn load_command(&self, name: &str) -> Option<DynCommand>;
+}
+
+#[derive(Drop)]
+pub struct DynCommand {
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub hidden_aliases: Vec<String>,
+    pub version: Option<String>,
+    pub about: String,
+    pub long_about: Option<String>,
+    pub after_help: Option<String>,
+    pub args: Vec<DynArg>,
+    pub rules: Vec<DynRule>,
+    pub subcommands: Vec<DynCommand>,
+    pub loaders: Vec<Box<dyn CommandLoader + Drop>>,
+    pub subcommand_required: bool,
+    pub allow_external_subcommands: bool,
+    pub args_override_self: bool,
+    pub allow_negative_numbers: bool,
+    pub trailing_var_arg: bool,
+    pub subcommand_heading: Option<String>,
+    pub hidden: bool,
+}
+
+impl DynCommand {
+    pub fn new(name: &str) -> DynCommand {
+        DynCommand {
+            name: String::from(name),
+            aliases: Vec::new(),
+            hidden_aliases: Vec::new(),
+            version: None,
+            about: String::new(),
+            long_about: None,
+            after_help: None,
+            args: Vec::new(),
+            rules: Vec::new(),
+            subcommands: Vec::new(),
+            loaders: Vec::new(),
+            subcommand_required: false,
+            allow_external_subcommands: false,
+            args_override_self: false,
+            allow_negative_numbers: false,
+            trailing_var_arg: false,
+            subcommand_heading: None,
+            hidden: false,
+        }
+    }
+
+    pub fn visible_alias(mut self, name: &str) -> DynCommand {
+        self.aliases.push(String::from(name));
+        self
+    }
+
+    pub fn alias(mut self, name: &str) -> DynCommand {
+        self.hidden_aliases.push(String::from(name));
+        self
+    }
+
+    pub fn matches_name(&self, raw: &[u8]) -> bool {
+        if bytes_eq(self.name.as_bytes(), raw) {
+            return true;
+        }
+        for i in 0..self.aliases.len() {
+            if bytes_eq(self.aliases[i].as_bytes(), raw) {
+                return true;
+            }
+        }
+        for i in 0..self.hidden_aliases.len() {
+            if bytes_eq(self.hidden_aliases[i].as_bytes(), raw) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn version(mut self, ver: &str) -> DynCommand {
+        self.version = Some(String::from(ver));
+        self
+    }
+
+    pub fn about(mut self, text: &str) -> DynCommand {
+        self.about = String::from(text);
+        self
+    }
+
+    pub fn long_about(mut self, text: &str) -> DynCommand {
+        self.long_about = Some(String::from(text));
+        self
+    }
+
+    pub fn after_help(mut self, text: &str) -> DynCommand {
+        self.after_help = Some(String::from(text));
+        self
+    }
+
+    pub fn arg(mut self, arg: DynArg) -> DynCommand {
+        self.args.push(arg);
+        self
+    }
+
+    pub fn rule(mut self, rule: DynRule) -> DynCommand {
+        self.rules.push(rule);
+        self
+    }
+
+    pub fn subcommand(mut self, cmd: DynCommand) -> DynCommand {
+        self.subcommands.push(cmd);
+        self
+    }
+
+    pub fn loader<L: CommandLoader + Drop + 'static>(mut self, loader: L) -> DynCommand {
+        self.loaders.push(Box::new(loader));
+        self
+    }
+
+    pub fn subcommand_required(mut self, yes: bool) -> DynCommand {
+        self.subcommand_required = yes;
+        self
+    }
+
+    pub fn allow_external_subcommands(mut self, yes: bool) -> DynCommand {
+        self.allow_external_subcommands = yes;
+        self
+    }
+
+    pub fn args_override_self(mut self, yes: bool) -> DynCommand {
+        self.args_override_self = yes;
+        self
+    }
+
+    pub fn allow_negative_numbers(mut self, yes: bool) -> DynCommand {
+        self.allow_negative_numbers = yes;
+        self
+    }
+
+    pub fn trailing_var_arg(mut self, yes: bool) -> DynCommand {
+        self.trailing_var_arg = yes;
+        self
+    }
+
+    pub fn subcommand_heading(mut self, title: &str) -> DynCommand {
+        self.subcommand_heading = Some(String::from(title));
+        self
+    }
+
+    pub fn hidden(mut self, yes: bool) -> DynCommand {
+        self.hidden = yes;
+        self
+    }
+
+    pub fn collect_summaries(&self) -> Vec<CommandSummary> {
+        let mut out = Vec::new();
+        for i in 0..self.subcommands.len() {
+            let sub = &self.subcommands[i];
+            if !sub.hidden {
+                out.push(CommandSummary {
+                    name: sub.name.clone(),
+                    aliases: sub.aliases.clone(),
+                    about: sub.about.clone(),
+                    hidden: false,
+                });
+            }
+        }
+        for i in 0..self.loaders.len() {
+            let items = self.loaders[i].list_commands();
+            for j in 0..items.len() {
+                if !items[j].hidden {
+                    out.push(items[j].clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn has_subcommands(&self) -> bool {
+        self.subcommands.len() > 0 || self.loaders.len() > 0
+    }
+
+    pub fn render_help(&self, layout: &LayoutConfig) -> String {
+        let mut sink = VecSink::new();
+        write_dyn_help(self, None, None, layout, &mut sink);
+        match String::from_utf8(sink.as_bytes().to_vec()) {
+            Ok(s) => s,
+            Err(_) => String::new(),
+        }
+    }
+
+    pub fn try_parse_slice(
+        &self,
+        args: &[&[u8]],
+        layout: &LayoutConfig,
+    ) -> Result<Matches, DynOutcome> {
+        let mut lex = Lexer::new(SliceStream::new(args));
+        let mut root = NoGlobals;
+        parse_dyn_into(self, &mut lex, &mut root, None, None, layout)
+    }
+
+    pub fn try_parse_env(&self, layout: &LayoutConfig) -> Result<Matches, DynOutcome> {
+        let mut lex = Lexer::new(EnvStream::from_env());
+        let mut root = NoGlobals;
+        parse_dyn_into(self, &mut lex, &mut root, None, None, layout)
+    }
+
+    #[unconfined]
+    pub fn parse(&self) -> Matches {
+        self.parse_with_color(ColorChoice::Auto)
+    }
+
+    #[unconfined]
+    pub fn parse_with_color(&self, color: ColorChoice) -> Matches {
+        let help_layout = auto_layout(1, color);
+        match self.try_parse_env(&help_layout) {
+            Ok(m) => m,
+            Err(DynOutcome::Help(text)) => {
+                write_stdout(text.as_bytes());
+                exit(0)
+            }
+            Err(DynOutcome::Version(name, ver)) => {
+                let mut out = VecSink::new();
+                write_version(name.as_str(), ver.as_str(), &mut out);
+                write_stdout(out.as_bytes());
+                exit(0)
+            }
+            Err(DynOutcome::Error(err)) => {
+                let err_layout = auto_layout(2, color);
+                let mut out = VecSink::new();
+                write_dyn_error(&err, &err_layout, &mut out);
+                write_stderr(out.as_bytes());
+                exit(2)
+            }
+        }
+    }
+}

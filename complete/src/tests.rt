@@ -1,0 +1,321 @@
+use clasp_core::{AncestorSpec, AppSpec, ArgKind, ByteSink, FromBytes, Spec, SubcmdSpec};
+use crate::{Shell, write_completions};
+
+fn check(cond: bool)
+    panics_only_if { ⊤ }
+{
+    if !cond {
+        abort();
+    }
+}
+
+#[derive(Drop)]
+struct BufSink {
+    buf: [u8; 4096],
+    len: usize,
+}
+
+impl BufSink {
+    fn new() -> BufSink {
+        BufSink {
+            buf: [0; 4096],
+            len: 0,
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        let n = if self.len <= 4096 { self.len } else { 4096 };
+        self.buf.split_at(n).0
+    }
+}
+
+impl ByteSink for BufSink {
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for i in 0..bytes.len() {
+            if self.len < 4096 {
+                self.buf[self.len] = bytes[i];
+                self.len += 1;
+            }
+        }
+    }
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.len() == 0 {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let limit = haystack.len() - needle.len() + 1;
+    for i in 0..limit {
+        let mut ok = true;
+        for j in 0..needle.len() {
+            if j < haystack.len() - i {
+                if haystack[i + j] != needle[j] {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+const MODE_VALS: [&str; 2] = ["fast", "small"];
+
+const ROOT_GLOBALS: [Spec; 3] = [
+    Spec {
+        short: Some("v"),
+        long: Some("verbose"),
+        aliases: &[],
+        kind: ArgKind::Count,
+        help: "Verbosity",
+        heading: None,
+        global: true,
+        hidden: false,
+        allow_hyphen: false,
+    },
+    Spec {
+        short: None,
+        long: Some("color"),
+        aliases: &["colour"],
+        kind: ArgKind::Toggle {
+            neg: "no-color",
+            default_on: true,
+            env: None,
+        },
+        help: "Don't colorize [auto]",
+        heading: None,
+        global: true,
+        hidden: false,
+        allow_hyphen: false,
+    },
+    Spec {
+        short: Some("m"),
+        long: Some("mode"),
+        aliases: &[],
+        kind: ArgKind::Opt {
+            value_name: "mode",
+            default_text: None,
+            env: None,
+            required: false,
+            multi: false,
+            possible_values: &MODE_VALS,
+            default_missing: None,
+            require_equals: false,
+            value_delimiter: None,
+        },
+        help: "Compression mode",
+        heading: None,
+        global: true,
+        hidden: false,
+        allow_hyphen: false,
+    },
+];
+
+const ROOT_ANCESTOR: AncestorSpec = AncestorSpec {
+    name: "rzip",
+    globals: &ROOT_GLOBALS,
+    parent: None,
+};
+
+const CHILD_SPEC: AppSpec = AppSpec {
+    name: "compress",
+    version: None,
+    about: "Compress",
+    long_about: None,
+    after_help: None,
+    parent: Some(&ROOT_ANCESTOR),
+    args: &[],
+    globals: &[],
+    commands: &[],
+    subcommand_required: false,
+};
+
+const CMDS: [SubcmdSpec; 1] = [SubcmdSpec {
+    name: "compress",
+    aliases: &["zip"],
+    help: "Compress user's stream",
+    hidden: false,
+    spec: &CHILD_SPEC,
+}];
+
+const ROOT_SPEC: AppSpec = AppSpec {
+    name: "rzip",
+    version: Some("0.1.0"),
+    about: "Archive tool",
+    long_about: None,
+    after_help: None,
+    parent: None,
+    args: &[],
+    globals: &ROOT_GLOBALS,
+    commands: &CMDS,
+    subcommand_required: true,
+};
+
+#[test]
+fn emits_escaped_bash_zsh_and_fish_completions()
+    panics_only_if { ⊤ }
+{
+    check(Shell::from_bytes(b"bash") == Some(Shell::Bash));
+    check(Shell::from_bytes(b"zsh") == Some(Shell::Zsh));
+    check(Shell::from_bytes(b"fish") == Some(Shell::Fish));
+    check(Shell::from_bytes(b"pwsh") == None);
+
+    let mut bash = BufSink::new();
+    write_completions(Shell::Bash, &ROOT_SPEC, &mut bash);
+    check(contains(bash.as_bytes(), b"rzip_compress|rzip_zip)"));
+    check(contains(bash.as_bytes(), b"--no-color"));
+    check(contains(bash.as_bytes(), b"--colour"));
+    check(contains(bash.as_bytes(), b"-m|--mode) ((i++)) ;;"));
+
+    let mut zsh = BufSink::new();
+    write_completions(Shell::Zsh, &ROOT_SPEC, &mut zsh);
+    check(contains(zsh.as_bytes(), b"#compdef rzip"));
+    check(contains(zsh.as_bytes(), b"--no-color"));
+    check(contains(zsh.as_bytes(), b"Don'\\''t colorize \\[auto\\]"));
+    check(contains(zsh.as_bytes(), b":value:(fast small)"));
+
+    let mut fish = BufSink::new();
+    write_completions(Shell::Fish, &ROOT_SPEC, &mut fish);
+    check(contains(fish.as_bytes(), b"complete -c rzip"));
+    check(contains(fish.as_bytes(), b"-l no-color"));
+    check(contains(fish.as_bytes(), b"Don\\'t colorize [auto]"));
+    check(contains(fish.as_bytes(), b"-f -a \"fast small\""));
+}
+
+const HYPHEN_ARGS: [Spec; 1] = [Spec {
+    short: Some("o"),
+    long: Some("out"),
+    aliases: &[],
+    kind: ArgKind::Opt {
+        value_name: "FILE",
+        default_text: None,
+        env: None,
+        required: false,
+        multi: false,
+        possible_values: &[],
+        default_missing: None,
+        require_equals: false,
+        value_delimiter: None,
+    },
+    help: "Output file",
+    heading: None,
+    global: false,
+    hidden: false,
+    allow_hyphen: false,
+}];
+
+const HYPHEN_ANC: AncestorSpec = AncestorSpec {
+    name: "my-tool",
+    globals: &[],
+    parent: None,
+};
+
+const REMOTE_ANC: AncestorSpec = AncestorSpec {
+    name: "remote",
+    globals: &[],
+    parent: Some(&HYPHEN_ANC),
+};
+
+const ADD_ARGS: [Spec; 1] = [Spec {
+    short: Some("f"),
+    long: Some("force"),
+    aliases: &[],
+    kind: ArgKind::Flag { env: None },
+    help: "Force",
+    heading: None,
+    global: false,
+    hidden: false,
+    allow_hyphen: false,
+}];
+
+const ADD_SPEC: AppSpec = AppSpec {
+    name: "add",
+    version: None,
+    about: "Add",
+    long_about: None,
+    after_help: None,
+    parent: Some(&REMOTE_ANC),
+    args: &ADD_ARGS,
+    globals: &[],
+    commands: &[],
+    subcommand_required: false,
+};
+
+const REMOTE_SUBS: [SubcmdSpec; 1] = [SubcmdSpec {
+    name: "add",
+    aliases: &["a"],
+    help: "Add remote",
+    hidden: false,
+    spec: &ADD_SPEC,
+}];
+
+const REMOTE_SPEC: AppSpec = AppSpec {
+    name: "remote",
+    version: None,
+    about: "Remotes",
+    long_about: None,
+    after_help: None,
+    parent: Some(&HYPHEN_ANC),
+    args: &[],
+    globals: &[],
+    commands: &REMOTE_SUBS,
+    subcommand_required: true,
+};
+
+const HYPHEN_SUBS: [SubcmdSpec; 1] = [SubcmdSpec {
+    name: "remote",
+    aliases: &[],
+    help: "Manage remotes",
+    hidden: false,
+    spec: &REMOTE_SPEC,
+}];
+
+const HYPHEN_ROOT: AppSpec = AppSpec {
+    name: "my-tool",
+    version: None,
+    about: "Hyphenated CLI",
+    long_about: None,
+    after_help: None,
+    parent: None,
+    args: &HYPHEN_ARGS,
+    globals: &[],
+    commands: &HYPHEN_SUBS,
+    subcommand_required: false,
+};
+
+#[test]
+fn sanitizes_hyphenated_names_and_scopes_nested_fish_and_zsh_value_opts()
+    panics_only_if { ⊤ }
+{
+    let mut bash = BufSink::new();
+    write_completions(Shell::Bash, &HYPHEN_ROOT, &mut bash);
+    let b = bash.as_bytes();
+    check(contains(b, b"_my_tool_completions()"));
+    check(contains(b, b"complete -F _my_tool_completions my-tool"));
+    check(contains(b, b"my-tool_remote_add|my-tool_remote_a)"));
+
+    let mut zsh = BufSink::new();
+    write_completions(Shell::Zsh, &HYPHEN_ROOT, &mut zsh);
+    let z = zsh.as_bytes();
+    check(contains(z, b"#compdef my-tool"));
+    check(contains(z, b"_my_tool()"));
+    check(contains(z, b"'--out[Output file]:FILE:'"));
+
+    let mut fish = BufSink::new();
+    write_completions(Shell::Fish, &HYPHEN_ROOT, &mut fish);
+    let f = fish.as_bytes();
+    check(contains(
+        f,
+        b"__fish_seen_subcommand_from remote; and not __fish_seen_subcommand_from add a",
+    ));
+    check(contains(
+        f,
+        b"__fish_seen_subcommand_from remote; and __fish_seen_subcommand_from add a",
+    ));
+}

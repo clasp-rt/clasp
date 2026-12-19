@@ -1,0 +1,177 @@
+use clasp_core::FromBytes;
+use core::str::from_utf8;
+use std::collections::HashMap;
+use std::ffi::{OsString, RefOsStr};
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ValueSource {
+    Default,
+    Env,
+    Cli,
+}
+
+#[derive(Clone, Drop)]
+pub enum MatchedValue {
+    Flag(bool),
+    Count(u64),
+    Toggle(bool),
+    Single(Vec<u8>),
+    Many(Vec<Vec<u8>>),
+}
+
+#[derive(Clone, Drop)]
+pub struct MatchEntry {
+    pub val: MatchedValue,
+    pub source: ValueSource,
+    pub seen: bool,
+}
+
+#[derive(Drop)]
+pub struct Matches {
+    pub name: String,
+    pub entries: HashMap<String, MatchEntry>,
+    pub subcommand: Option<(String, Box<Matches>)>,
+    pub external: Option<(String, Vec<Vec<u8>>)>,
+    pub external_raw: Option<(Vec<u8>, Vec<Vec<u8>>)>,
+}
+
+impl Matches {
+    pub fn new(name: &str) -> Matches {
+        Matches {
+            name: String::from(name),
+            entries: HashMap::new(),
+            subcommand: None,
+            external: None,
+            external_raw: None,
+        }
+    }
+
+    pub fn command_name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    pub fn seen(&self, id: &str) -> bool {
+        match self.entries.get(id) {
+            Some(e) => e.seen,
+            None => false,
+        }
+    }
+
+    pub fn source(&self, id: &str) -> Option<ValueSource> {
+        match self.entries.get(id) {
+            Some(e) => Some(e.source),
+            None => None,
+        }
+    }
+
+    pub fn flag(&self, id: &str) -> bool {
+        match self.entries.get(id) {
+            Some(e) => match e.val {
+                MatchedValue::Flag(b) => b,
+                _ => false,
+            },
+            None => false,
+        }
+    }
+
+    pub fn count(&self, id: &str) -> u64 {
+        match self.entries.get(id) {
+            Some(e) => match e.val {
+                MatchedValue::Count(n) => n,
+                _ => 0,
+            },
+            None => 0,
+        }
+    }
+
+    pub fn toggle(&self, id: &str) -> bool {
+        match self.entries.get(id) {
+            Some(e) => match e.val {
+                MatchedValue::Toggle(b) => b,
+                _ => false,
+            },
+            None => false,
+        }
+    }
+
+    pub fn get_bytes(&self, id: &str) -> Option<&[u8]> {
+        match self.entries.get(id) {
+            Some(e) => match &e.val {
+                MatchedValue::Single(v) => Some(v.as_slice()),
+                _ => None,
+            },
+            None => None,
+        }
+    }
+
+    pub fn get_str(&self, id: &str) -> Option<&str> {
+        let raw = self.get_bytes(id)?;
+        match from_utf8(raw) {
+            Ok(s) => Some(s),
+            Err(_) => None,
+        }
+    }
+
+    pub fn get_string(&self, id: &str) -> Option<String> {
+        let s = self.get_str(id)?;
+        Some(String::from(s))
+    }
+
+    pub fn get_path(&self, id: &str) -> Option<PathBuf> {
+        let raw = self.get_bytes(id)?;
+        Some(PathBuf::from(RefOsStr::from_bytes(raw)))
+    }
+
+    pub fn get_os_string(&self, id: &str) -> Option<OsString> {
+        let raw = self.get_bytes(id)?;
+        Some(RefOsStr::from_bytes(raw).to_os_string())
+    }
+
+    pub fn get_one<'a, T: FromBytes<'a>>(&'a self, id: &str) -> Option<T> {
+        let raw = self.get_bytes(id)?;
+        T::from_bytes(raw)
+    }
+
+    pub fn get_many_bytes(&self, id: &str) -> &[Vec<u8>] {
+        match self.entries.get(id) {
+            Some(e) => match &e.val {
+                MatchedValue::Many(v) => v.as_slice(),
+                _ => &[],
+            },
+            None => &[],
+        }
+    }
+
+    pub fn get_many_str(&self, id: &str) -> Vec<&str> {
+        let raw = self.get_many_bytes(id);
+        let mut out = Vec::new();
+        for i in 0..raw.len() {
+            if let Ok(s) = from_utf8(raw[i].as_slice()) {
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    pub fn subcommand(&self) -> Option<(&str, &Matches)> {
+        match &self.subcommand {
+            Some((name, inner)) => Some((name.as_str(), &**inner)),
+            None => None,
+        }
+    }
+
+    pub fn external_subcommand(&self) -> Option<(&str, &[Vec<u8>])> {
+        match &self.external {
+            Some((name, args)) => Some((name.as_str(), args.as_slice())),
+            None => None,
+        }
+    }
+
+    pub fn external_subcommand_raw(&self) -> Option<(&[u8], &[Vec<u8>])> {
+        match &self.external_raw {
+            Some((name, args)) => Some((name.as_slice(), args.as_slice())),
+            None => None,
+        }
+    }
+}

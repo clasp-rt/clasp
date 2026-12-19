@@ -1,0 +1,85 @@
+#[derive(Clone, Copy)]
+pub enum ArgKind {
+    Flag { env: Option<&'static str> },
+    Count,
+    Toggle {
+        neg: &'static str,
+        default_on: bool,
+        env: Option<&'static str>,
+    },
+    Opt {
+        value_name: &'static str,
+        default_text: Option<&'static str>,
+        env: Option<&'static str>,
+        required: bool,
+        multi: bool,
+        possible_values: &'static [&'static str],
+        default_missing: Option<&'static str>,
+        require_equals: bool,
+        value_delimiter: Option<u8>,
+    },
+    Pos {
+        value_name: &'static str,
+        env: Option<&'static str>,
+        required: bool,
+        variadic: bool,
+        possible_values: &'static [&'static str],
+        last: bool,
+        trailing: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub struct Spec {
+    pub short: Option<&'static str>,
+    pub long: Option<&'static str>,
+    pub aliases: &'static [&'static str],
+    pub kind: ArgKind,
+    pub help: &'static str,
+    pub heading: Option<&'static str>,
+    pub global: bool,
+    pub hidden: bool,
+    pub allow_hyphen: bool,
+}
+
+impl Spec {
+    pub fn short_byte(&self) -> Option<u8> {
+        match self.short {
+            Some(s) => {
+                let b = s.as_bytes();
+                if b.len() > 0 { Some(b[0]) } else { None }
+            }
+            None => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct AncestorSpec {
+    pub name: &'static str,
+    pub globals: &'static [Spec],
+    pub parent: Option<&'static AncestorSpec>,
+}
+
+#[derive(Clone, Copy)]
+pub struct SubcmdSpec {
+    pub name: &'static str,
+    pub aliases: &'static [&'static str],
+    pub help: &'static str,
+    pub hidden: bool,
+    pub spec: &'static AppSpec,
+}
+
+#[derive(Clone, Copy)]
+pub struct AppSpec {
+    pub name: &'static str,
+    pub version: Option<&'static str>,
+    pub about: &'static str,
+    pub long_about: Option<&'static str>,
+    pub after_help: Option<&'static str>,
+    pub parent: Option<&'static AncestorSpec>,
+    pub args: &'static [Spec],
+    pub globals: &'static [Spec],
+    pub commands: &'static [SubcmdSpec],
+    pub subcommand_required: bool,
+}

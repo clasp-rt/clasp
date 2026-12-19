@@ -1,0 +1,22 @@
+#![targets("x86_64-linux")]
+
+pub mod command;
+pub mod complete;
+pub mod engine;
+pub mod error;
+pub mod help;
+pub mod matches;
+pub mod router;
+pub mod schema;
+pub mod suggest;
+#[cfg(test)]
+mod tests;
+
+pub use command::{CommandLoader, CommandSummary, DynCommand};
+pub use complete::{write_dyn_completions, write_hybrid_completions};
+pub use error::{DynError, DynOutcome, write_dyn_error};
+pub use help::{DynAncestor, write_dyn_help, write_dyn_help_mode, write_dyn_usage_line};
+pub use matches::{MatchEntry, MatchedValue, Matches, ValueSource};
+pub use router::DynRouter;
+pub use schema::{ArgValidator, DynArg, DynArgKind, DynRule};
+pub use suggest::{suggest_dyn_command, suggest_dyn_flag};

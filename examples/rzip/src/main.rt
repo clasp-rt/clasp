@@ -1,0 +1,121 @@
+#![targets("x86_64-linux")]
+
+use clasp::{VecSink, clasp, clasp_enum, finish_with_hint, write_stdout};
+use clasp_complete::{Shell, write_completions};
+use clasp_suggest::suggest_for_error;
+use std::path::PathBuf;
+
+clasp_enum! {
+    pub enum Algo {
+        Deflate ("deflate") "Standard RFC 1951 deflate",
+        Stored  ("stored")  "Uncompressed stored blocks",
+    }
+}
+
+clasp! {
+    pub app Rzip ("rzip", version = "0.1.0", about = "Compress or decompress verified streams") {
+        global count  verbose (-v, --verbose): u8 "Increase verbosity (-v, -vv, -vvv)";
+        global flag   quiet   (-q, --quiet)       "Suppress non-error output";
+        global toggle color   (--color / --no-color) = true, env = "RZIP_COLOR" "Colored output";
+        global opt    jobs    (-j, --jobs): u16 = 4, env = "RZIP_JOBS" "Worker threads";
+
+        rules {
+            conflicts(quiet, verbose);
+        }
+
+        subcommand cmd: RzipCmd {
+            cmd Compress ("compress", alias = "c") "Compress input into a zlib stream" {
+                opt algo   (-a, --algo): Algo = Algo::Deflate, choices = Algo::VALUES "Compression algorithm";
+                opt level  (-l, --level): u8 = 6 "Compression level (1-9)";
+                opt output (-o, --output-file): Option<PathBuf> "Output path";
+                pos input: PathBuf "Input file";
+            }
+
+            cmd Remote ("remote") "Manage remote archive targets" {
+                global opt    profile (-p, --profile): Option<String>, env = "RZIP_PROFILE" "Target profile";
+                global toggle verify  (--verify / --no-verify) = true "Verify checksums";
+
+                subcommand action: RemoteCmd {
+                    cmd Add ("add") "Register a remote target" {
+                        flag force (-f, --force) "Overwrite existing target";
+                        pos  name: String "Target name";
+                        pos  url: String "Target URL";
+                    }
+
+                    cmd Remove ("rm") "Remove a remote target" {
+                        pos name: String "Target name";
+                    }
+                }
+            }
+
+            cmd Completions ("completions") "Generate shell completions" {
+                pos shell: Shell "Shell name (bash, zsh, fish)";
+            }
+        }
+    }
+}
+
+#[unconfined]
+fn main() {
+    let Rzip {
+        verbose,
+        quiet,
+        color,
+        jobs,
+        cmd,
+    } = finish_with_hint(Rzip::try_parse_env(), suggest_for_error);
+    match cmd {
+        RzipCmd::Compress(c) => {
+            let Compress {
+                algo,
+                level,
+                output: _,
+                input: _,
+            } = c;
+            if !quiet {
+                println!(
+                    "compress algo={} level={} jobs={} verbose={} color={}",
+                    algo.as_str(),
+                    level,
+                    jobs,
+                    verbose,
+                    color
+                );
+            }
+        }
+        RzipCmd::Remote(r) => {
+            let Remote {
+                profile,
+                verify,
+                action,
+            } = r;
+            let prof = match &profile {
+                Some(p) => p.as_str(),
+                None => "-",
+            };
+            match action {
+                RemoteCmd::Add(a) => {
+                    let Add { force, name, url } = a;
+                    if !quiet {
+                        println!(
+                            "remote add name={} url={} force={} profile={} verify={} verbose={} color={}",
+                            name, url, force, prof, verify, verbose, color
+                        );
+                    }
+                }
+                RemoteCmd::Remove(rm) => {
+                    let Remove { name } = rm;
+                    if !quiet {
+                        println!("remote rm name={} profile={} verify={}", name, prof, verify);
+                    }
+                }
+            }
+        }
+        RzipCmd::Completions(comp) => {
+            let Completions { shell } = comp;
+            let mut out = VecSink::new();
+            write_completions(shell, &Rzip::SPEC, &mut out);
+            write_stdout(out.as_bytes());
+        }
+    }
+}

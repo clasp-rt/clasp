@@ -1,0 +1,367 @@
+use clasp_core::{AncestorSpec, AppSpec, ArgKind, ByteSink, Spec, SubcmdSpec, bytes_eq};
+use crate::{
+    ColumnMeasure, LayoutConfig, MeasureSink, WrapConfig, clean_default_display, strip_ansi,
+    visible_width, visible_width_bytes, write_row, write_styled_help, write_styled_help_mode,
+    write_wrapped, write_wrapped_from_col,
+};
+
+fn check(cond: bool)
+    panics_only_if { ⊤ }
+{
+    if !cond {
+        abort();
+    }
+}
+
+#[derive(Drop)]
+struct BufSink {
+    buf: [u8; 4096],
+    len: usize,
+}
+
+impl BufSink {
+    fn new() -> BufSink {
+        BufSink {
+            buf: [0; 4096],
+            len: 0,
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        let n = if self.len <= 4096 { self.len } else { 4096 };
+        self.buf.split_at(n).0
+    }
+}
+
+impl ByteSink for BufSink {
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for i in 0..bytes.len() {
+            if self.len < 4096 {
+                self.buf[self.len] = bytes[i];
+                self.len += 1;
+            }
+        }
+    }
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.len() == 0 {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let limit = haystack.len() - needle.len() + 1;
+    for i in 0..limit {
+        let mut ok = true;
+        for j in 0..needle.len() {
+            if j < haystack.len() - i {
+                if haystack[i + j] != needle[j] {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn measures_csi_osc8_and_unicode_widths()
+    panics_only_if { ⊤ }
+{
+    check(visible_width("\x1b[1;36m--verbose\x1b[0m") == 9);
+    check(visible_width("\x1b]8;;https://example.com\x1b\\docs\x1b]8;;\x1b\\") == 4);
+    check(visible_width("ab\u{4e2d}\u{6587}") == 6);
+    check(visible_width("e\u{0301}") == 1);
+
+    let mut stripped = BufSink::new();
+    strip_ansi(
+        "\x1b[31merr\x1b[0m: \x1b]8;;https://x\x07link\x1b]8;;\x07",
+        &mut stripped,
+    );
+    check(bytes_eq(stripped.as_bytes(), b"err: link"));
+
+    let mut ms = MeasureSink::new();
+    ms.write_bytes(b"\x1b[1;");
+    ms.write_bytes(b"36mhello");
+    ms.write_bytes(b"\x1b[0m");
+    check(ms.cols() == 5);
+}
+
+#[test]
+fn wraps_ansi_and_osc8_without_gutter_bleed_and_handles_crlf()
+    panics_only_if { ⊤ }
+{
+    let mut out = BufSink::new();
+    write_wrapped(
+        "\x1b[33malpha beta gamma delta\x1b[0m",
+        WrapConfig::new(14, 2, 4),
+        &mut out,
+    );
+    let got = out.as_bytes();
+    check(contains(got, b"  \x1b[33malpha beta\x1b[0m\n    \x1b[33mgamma"));
+    check(!contains(got, b"\n\x1b[33m    "));
+
+    let mut osc = BufSink::new();
+    write_wrapped(
+        "\x1b]8;;https://ex.io\x1b\\click here please\x1b]8;;\x1b\\",
+        WrapConfig::new(12, 2, 4),
+        &mut osc,
+    );
+    let og = osc.as_bytes();
+    check(contains(og, b"\x1b]8;;\x1b\\\n    \x1b]8;;https://ex.io\x1b\\"));
+
+    let mut crlf = BufSink::new();
+    write_wrapped("line1\r\nline2", WrapConfig::new(40, 0, 0), &mut crlf);
+    check(bytes_eq(crlf.as_bytes(), b"line1\nline2"));
+}
+
+#[test]
+fn hard_breaks_long_tokens_and_narrow_widths_safely()
+    panics_only_if { ⊤ }
+{
+    let mut out = BufSink::new();
+    write_wrapped("abcdefghij", WrapConfig::new(4, 0, 0), &mut out);
+    check(bytes_eq(out.as_bytes(), b"abcd\nefgh\nij"));
+
+    let mut tiny = BufSink::new();
+    write_wrapped("\u{4e2d}\u{6587}", WrapConfig::new(1, 0, 0), &mut tiny);
+    check(contains(tiny.as_bytes(), "\u{4e2d}\n\u{6587}".as_bytes()));
+
+    let mut unclosed = BufSink::new();
+    write_wrapped("\x1b[31mabc\x1b[", WrapConfig::new(10, 0, 0), &mut unclosed);
+    check(contains(unclosed.as_bytes(), b"abc"));
+}
+
+#[test]
+fn two_column_aligns_overflows_and_stacks_when_narrow()
+    panics_only_if { ⊤ }
+{
+    let cfg = LayoutConfig::plain(60);
+    let mut m = ColumnMeasure::new(&cfg);
+    m.observe("\x1b[1m-v, --verbose\x1b[0m");
+    m.observe("-q");
+    let col = m.finish();
+    check(col == 15);
+
+    let mut out = BufSink::new();
+    write_row(
+        "\x1b[1m-v, --verbose\x1b[0m",
+        "Increase verbosity across nested commands",
+        col,
+        &cfg,
+        &mut out,
+    );
+    write_row("-q", "Quiet mode", col, &cfg, &mut out);
+    let got = out.as_bytes();
+    check(contains(got, b"  \x1b[1m-v, --verbose\x1b[0m  Increase"));
+    check(contains(got, b"  -q             Quiet mode\n"));
+
+    let narrow = LayoutConfig::plain(40);
+    let mut narrow_out = BufSink::new();
+    write_row(
+        "-v, --verbose",
+        "Increase verbosity",
+        col,
+        &narrow,
+        &mut narrow_out,
+    );
+    check(contains(
+        narrow_out.as_bytes(),
+        b"  -v, --verbose\n      Increase verbosity\n",
+    ));
+}
+
+const TEST_GLOBALS: [Spec; 1] = [Spec {
+    short: Some("v"),
+    long: Some("verbose"),
+    aliases: &[],
+    kind: ArgKind::Count,
+    help: "Increase verbosity",
+    heading: None,
+    global: true,
+    hidden: false,
+    allow_hyphen: false,
+}];
+
+const TEST_ANCESTOR: AncestorSpec = AncestorSpec {
+    name: "rzip",
+    globals: &TEST_GLOBALS,
+    parent: None,
+};
+
+const TEST_ARGS: [Spec; 2] = [
+    Spec {
+        short: Some("f"),
+        long: Some("force"),
+        aliases: &["overwrite"],
+        kind: ArgKind::Flag { env: None },
+        help: "Overwrite existing target when already present",
+        heading: None,
+        global: false,
+        hidden: false,
+        allow_hyphen: false,
+    },
+    Spec {
+        short: None,
+        long: Some("secret"),
+        aliases: &[],
+        kind: ArgKind::Flag { env: None },
+        help: "Internal only",
+        heading: None,
+        global: false,
+        hidden: true,
+        allow_hyphen: false,
+    },
+];
+
+const TEST_SPEC: AppSpec = AppSpec {
+    name: "add",
+    version: None,
+    about: "Register a remote target",
+    long_about: Some("Register a remote target with detailed replication settings."),
+    after_help: Some("See docs for examples."),
+    parent: Some(&TEST_ANCESTOR),
+    args: &TEST_ARGS,
+    globals: &[],
+    commands: &[],
+    subcommand_required: false,
+};
+
+const TEST_CMDS: [SubcmdSpec; 0] = [];
+const OUT_CHOICES: [&str; 2] = ["json", "text"];
+
+#[test]
+fn renders_styled_plain_and_short_help_with_clean_defaults()
+    panics_only_if { ⊤ }
+{
+    let _ = &TEST_CMDS;
+    check(bytes_eq(
+        clean_default_display("String::from(\"us-east-1\")", &[]),
+        b"us-east-1",
+    ));
+    check(bytes_eq(
+        clean_default_display("OutputFormat::Json", &OUT_CHOICES),
+        b"json",
+    ));
+
+    let mut plain = BufSink::new();
+    write_styled_help(&TEST_SPEC, &LayoutConfig::plain(72), &mut plain);
+    let p = plain.as_bytes();
+    check(contains(p, b"detailed replication settings"));
+    check(contains(p, b"USAGE:\n  rzip add [OPTIONS]\n"));
+    check(contains(p, b"  -f, --force  Overwrite existing target"));
+    check(contains(p, b"[aliases: overwrite]"));
+    check(!contains(p, b"--secret"));
+    check(contains(
+        p,
+        b"GLOBAL OPTIONS:\n  -v, --verbose...  Increase verbosity\n",
+    ));
+    check(contains(p, b"See docs for examples."));
+
+    let mut short_out = BufSink::new();
+    write_styled_help_mode(&TEST_SPEC, true, &LayoutConfig::plain(72), &mut short_out);
+    let sh = short_out.as_bytes();
+    check(contains(sh, b"Register a remote target\n\n"));
+    check(!contains(sh, b"See docs for examples."));
+
+    let mut ansi = BufSink::new();
+    write_styled_help(&TEST_SPEC, &LayoutConfig::ansi(72), &mut ansi);
+    check(contains(ansi.as_bytes(), b"\x1b[1;4mUSAGE:\x1b[0m"));
+}
+
+const HEADED_GLOBALS: [Spec; 1] = [Spec {
+    short: Some("o"),
+    long: Some("out"),
+    aliases: &[],
+    kind: ArgKind::Flag {
+        env: Some("OUT_ENV"),
+    },
+    help: "Output flag",
+    heading: Some("OUTPUT OPTIONS"),
+    global: true,
+    hidden: false,
+    allow_hyphen: false,
+}];
+
+const HEADED_ARGS: [Spec; 1] = [Spec {
+    short: None,
+    long: None,
+    aliases: &[],
+    kind: ArgKind::Pos {
+        value_name: "src",
+        env: Some("SRC_ENV"),
+        required: true,
+        variadic: false,
+        possible_values: &[],
+        last: false,
+        trailing: false,
+    },
+    help: "Source input",
+    heading: Some("INPUTS"),
+    global: false,
+    hidden: false,
+    allow_hyphen: false,
+}];
+
+const HEADED_SPEC: AppSpec = AppSpec {
+    name: "headed",
+    version: None,
+    about: "",
+    long_about: None,
+    after_help: None,
+    parent: None,
+    args: &HEADED_ARGS,
+    globals: &HEADED_GLOBALS,
+    commands: &[],
+    subcommand_required: false,
+};
+
+#[test]
+fn sgr_multi_reset_measure_parity_wrapping_edge_and_headed_globals()
+    panics_only_if { ⊤ }
+{
+    let mut sgr_out = BufSink::new();
+    write_wrapped(
+        "\x1b[1;34malpha\x1b[0;31m beta gamma\x1b[1;0m delta",
+        WrapConfig::new(12, 0, 0),
+        &mut sgr_out,
+    );
+    let sg = sgr_out.as_bytes();
+    check(contains(sg, b"\n\x1b[0;31mgamma"));
+    check(!contains(sg, b"\x1b[1;34m\x1b[0;31m"));
+    check(!contains(sg, b"\n\x1b[1;0mdelta"));
+
+    let mut ms = MeasureSink::new();
+    let malformed = b"\x1b[1\x1b[31mhi\x1b[0m";
+    ms.write_bytes(malformed);
+    check(ms.cols() == visible_width_bytes(malformed));
+
+    let mut ms_utf8 = MeasureSink::new();
+    let trunc = b"ab\xe4\xb8";
+    ms_utf8.write_bytes(trunc);
+    check(ms_utf8.cols() == visible_width_bytes(trunc));
+
+    let mut wrap_eq = BufSink::new();
+    write_wrapped("abcdefgh world1", WrapConfig::new(16, 2, 10), &mut wrap_eq);
+    check(bytes_eq(wrap_eq.as_bytes(), b"  abcdefgh\n          world1"));
+
+    let mut lead = BufSink::new();
+    write_wrapped_from_col("  hello", WrapConfig::new(40, 10, 10), 10, true, &mut lead);
+    check(bytes_eq(lead.as_bytes(), b"hello"));
+
+    let mut h_out = BufSink::new();
+    write_styled_help(&HEADED_SPEC, &LayoutConfig::plain(72), &mut h_out);
+    let ho = h_out.as_bytes();
+    check(contains(ho, b"OUTPUT OPTIONS:"));
+    check(contains(ho, b"--out"));
+    check(contains(ho, b"[env: OUT_ENV]"));
+    check(contains(ho, b"INPUTS:"));
+    check(contains(ho, b"<src>"));
+    check(contains(ho, b"[env: SRC_ENV]"));
+    check(!contains(ho, b"ARGS:"));
+}

@@ -1,0 +1,66 @@
+use crate::spec::AppSpec;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ErrorKind {
+    UnknownFlag,
+    UnknownCommand,
+    MissingValue,
+    UnexpectedValue,
+    MissingRequired,
+    InvalidValue,
+    UnexpectedPositional,
+    MissingCommand,
+    Conflict,
+    Needs,
+    OneOf,
+    AnyOf,
+    DuplicateArg,
+    RequiresEquals,
+    TooFewValues,
+    TooManyValues,
+}
+
+#[derive(Clone, Copy)]
+pub struct Error<'a> {
+    pub kind: ErrorKind,
+    pub target: &'a [u8],
+    pub short: Option<u8>,
+    pub detail: &'static str,
+    pub spec: &'static AppSpec,
+}
+
+impl<'a> Error<'a> {
+    pub const fn new(
+        kind: ErrorKind,
+        target: &'a [u8],
+        detail: &'static str,
+        spec: &'static AppSpec,
+    ) -> Error<'a> {
+        Error {
+            kind,
+            target,
+            short: None,
+            detail,
+            spec,
+        }
+    }
+
+    pub const fn unknown_short(ch: u8, spec: &'static AppSpec) -> Error<'a> {
+        Error {
+            kind: ErrorKind::UnknownFlag,
+            target: b"",
+            short: Some(ch),
+            detail: "",
+            spec,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Outcome<'a> {
+    Help(&'static AppSpec),
+    ShortHelp(&'static AppSpec),
+    Version(&'static str, &'static str),
+    Error(Error<'a>),
+    Handled,
+}

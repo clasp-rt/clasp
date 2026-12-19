@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "clasp_fmt",
+    const_eval = True,
+    deps = ["//core:clasp_core"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "clasp_fmt_test",
+    size = "small",
+    crate = ":clasp_fmt",
+)

@@ -1,0 +1,399 @@
+#![targets("x86_64-linux")]
+
+use clasp::{VecSink, bytes_eq, clasp, clasp_enum, write_stdout};
+use clasp_complete::Shell;
+use clasp_dyn::{CommandLoader, CommandSummary, DynArg, DynCommand, DynRouter, DynRule, Matches};
+
+clasp_enum! {
+    pub enum OutputFormat {
+        Json  ("json")  "JSON output",
+        Text  ("text")  "Tab-delimited text output",
+        Table ("table") "ASCII table output",
+    }
+}
+
+clasp! {
+    pub app Rcloud ("rcloud", version = "0.2.0", about = "Unified multi-service cloud CLI powered by static clasp! + lazy clasp_dyn plugins") {
+        global count  verbose (-v, --verbose): u8 "Increase diagnostic verbosity (-v, -vv, -vvv)";
+        global flag   quiet   (-q, --quiet)       "Suppress non-error output";
+        global toggle color   (--color / --no-color) = true, env = "RCLOUD_COLOR" "Enable ANSI colored output";
+        global opt    profile (-p, --profile): Option<String>, env = "RCLOUD_PROFILE" "Named credential profile";
+        global opt    region  (-r, --region): String = String::from("us-east-1"), env = "RCLOUD_REGION" "Target cloud region";
+        global opt    output  (-o, --output): OutputFormat = OutputFormat::Json, env = "RCLOUD_OUTPUT", choices = OutputFormat::VALUES "Response formatting style";
+
+        rules {
+            conflicts(quiet, verbose);
+        }
+
+        subcommand cmd: Option<RcloudCmd> {
+            cmd Configure ("configure") "Configure credentials and default profile settings" {
+                opt set_region (--set-region): Option<String> "Persist default cloud region";
+                flag list (-l, --list) "List configured profiles";
+            }
+
+            cmd Completions ("completions") "Generate shell completions for static commands and dynamic services" {
+                pos shell: Shell "Shell name (bash, zsh, fish)";
+            }
+        }
+    }
+}
+
+#[derive(Drop)]
+struct BuiltinServices;
+
+impl CommandLoader for BuiltinServices {
+    fn list_commands(&self) -> Vec<CommandSummary> {
+        vec![
+            CommandSummary::new("s3", "Object storage buckets, copies, and sync operations"),
+            CommandSummary::new("ec2", "Elastic compute instances and launch templates"),
+            CommandSummary::new("iam", "Identity, roles, and access keys"),
+        ]
+    }
+
+    fn load_command(&self, name: &str) -> Option<DynCommand> {
+        if bytes_eq(name.as_bytes(), b"s3") {
+            let ls = DynCommand::new("ls")
+                .about("List buckets or objects under a prefix")
+                .arg(
+                    DynArg::flag("human")
+                        .long("human-readable")
+                        .help("Display object sizes in human-readable units"),
+                )
+                .arg(
+                    DynArg::flag("summarize")
+                        .long("summarize")
+                        .help("Display summary totals at the end of listing"),
+                )
+                .arg(
+                    DynArg::pos("uri")
+                        .required(false)
+                        .help("Optional s3://bucket/prefix URI"),
+                );
+
+            let cp = DynCommand::new("cp")
+                .about("Copy local files or S3 objects")
+                .long_about(
+                    "Copies a local file or S3 object to another location locally or in S3.\n\nSupports \x1b[1;33mserver-side encryption\x1b[0m, custom storage classes, and recursive directory transfers.",
+                )
+                .arg(
+                    DynArg::flag("recursive")
+                        .short(b'R')
+                        .long("recursive")
+                        .heading("STORAGE OPTIONS")
+                        .help(
+                            "Perform the copy on all files or objects under the specified directory or prefix",
+                        ),
+                )
+                .arg(
+                    DynArg::opt("storage_class")
+                        .long("storage-class")
+                        .value_name("CLASS")
+                        .heading("STORAGE OPTIONS")
+                        .choices(&["STANDARD", "GLACIER", "DEEP_ARCHIVE"])
+                        .ignore_case(true)
+                        .default_value("STANDARD")
+                        .help("Destination object storage class"),
+                )
+                .arg(
+                    DynArg::flag("dryrun").long("dryrun").help(
+                        "Display operations that would run without performing them",
+                    ),
+                )
+                .arg(DynArg::pos("src").help("Source local path or s3:// URI"))
+                .arg(DynArg::pos("dst").help("Destination local path or s3:// URI"));
+
+            return Some(
+                DynCommand::new("s3")
+                    .about("Object storage service")
+                    .arg(
+                        DynArg::opt("endpoint")
+                            .long("endpoint-url")
+                            .value_name("URL")
+                            .env("RCLOUD_S3_ENDPOINT")
+                            .global(true)
+                            .help(
+                                "Override the S3 API endpoint URL for custom or local object stores",
+                            ),
+                    )
+                    .arg(
+                        DynArg::toggle("verify_ssl", "verify-ssl", "no-verify-ssl", true)
+                            .global(true)
+                            .help("Verify TLS certificates when talking to the S3 endpoint"),
+                    )
+                    .subcommand(ls)
+                    .subcommand(cp)
+                    .subcommand_required(true),
+            );
+        }
+
+        if bytes_eq(name.as_bytes(), b"ec2") {
+            let desc = DynCommand::new("describe-instances")
+                .about("Describe one or more compute instances")
+                .arg(
+                    DynArg::opt_multi("instance_id")
+                        .long("instance-id")
+                        .value_name("ID")
+                        .value_delimiter(b',')
+                        .help("Filter by instance ID (repeatable or comma-separated)"),
+                )
+                .arg(
+                    DynArg::opt("max_results")
+                        .long("max-results")
+                        .value_name("N")
+                        .default_value("50")
+                        .help("Maximum number of results per page"),
+                );
+            return Some(
+                DynCommand::new("ec2")
+                    .about("Elastic compute service")
+                    .subcommand(desc)
+                    .subcommand_required(true),
+            );
+        }
+
+        if bytes_eq(name.as_bytes(), b"iam") {
+            let whoami = DynCommand::new("whoami").about(
+                "Inspect the active caller identity and assumed role",
+            );
+            return Some(
+                DynCommand::new("iam")
+                    .about("Identity and access management")
+                    .subcommand(whoami)
+                    .subcommand_required(true),
+            );
+        }
+
+        None
+    }
+}
+
+#[derive(Drop)]
+struct PluginSpec {
+    name: String,
+    about: String,
+    sub_name: String,
+    sub_about: String,
+    opt_name: String,
+    opt_help: String,
+}
+
+#[derive(Drop)]
+struct PluginRegistry {
+    plugins: Vec<PluginSpec>,
+}
+
+impl PluginRegistry {
+    fn builtin_demo() -> PluginRegistry {
+        PluginRegistry {
+            plugins: vec![
+                PluginSpec {
+                    name: String::from("cost"),
+                    about: String::from("Plugin: cloud spend explorer and budget forecasts"),
+                    sub_name: String::from("report"),
+                    sub_about: String::from("Generate a monthly spend breakdown"),
+                    opt_name: String::from("month"),
+                    opt_help: String::from("Billing month in YYYY-MM format"),
+                },
+                PluginSpec {
+                    name: String::from("audit"),
+                    about: String::from("Plugin: compliance and IAM posture scanner"),
+                    sub_name: String::from("scan"),
+                    sub_about: String::from("Run a compliance posture scan"),
+                    opt_name: String::from("standard"),
+                    opt_help: String::from("Compliance benchmark name"),
+                },
+            ],
+        }
+    }
+}
+
+impl CommandLoader for PluginRegistry {
+    fn list_commands(&self) -> Vec<CommandSummary> {
+        let mut out = Vec::new();
+        for i in 0..self.plugins.len() {
+            out.push(CommandSummary::new(
+                self.plugins[i].name.as_str(),
+                self.plugins[i].about.as_str(),
+            ));
+        }
+        out
+    }
+
+    fn load_command(&self, name: &str) -> Option<DynCommand> {
+        for i in 0..self.plugins.len() {
+            let p = &self.plugins[i];
+            if bytes_eq(name.as_bytes(), p.name.as_bytes()) {
+                let sub = DynCommand::new(p.sub_name.as_str())
+                    .about(p.sub_about.as_str())
+                    .arg(
+                        DynArg::opt(p.opt_name.as_str())
+                            .long(p.opt_name.as_str())
+                            .required(true)
+                            .help(p.opt_help.as_str()),
+                    )
+                    .arg(
+                        DynArg::flag("export")
+                            .long("export")
+                            .help("Export results to disk"),
+                    )
+                    .arg(
+                        DynArg::opt("dest")
+                            .long("dest")
+                            .help("Destination file for exported output"),
+                    )
+                    .rule(DynRule::needs("dest", "export"));
+                return Some(
+                    DynCommand::new(p.name.as_str())
+                        .about(p.about.as_str())
+                        .subcommand(sub)
+                        .subcommand_required(true),
+                );
+            }
+        }
+        None
+    }
+}
+
+#[unconfined]
+fn print_dyn_result(
+    m: &Matches,
+    verbose: u8,
+    color: bool,
+    region: &str,
+    profile: &str,
+    output: &str,
+) {
+    let svc = m.command_name();
+    if bytes_eq(svc.as_bytes(), b"s3") {
+        let ep = match m.get_str("endpoint") {
+            Some(s) => s,
+            None => "default",
+        };
+        let verify = m.toggle("verify_ssl");
+        match m.subcommand() {
+            Some((sub, sm)) => {
+                if bytes_eq(sub.as_bytes(), b"cp") {
+                    let src = match sm.get_str("src") {
+                        Some(s) => s,
+                        None => "",
+                    };
+                    let dst = match sm.get_str("dst") {
+                        Some(s) => s,
+                        None => "",
+                    };
+                    let class = match sm.get_str("storage_class") {
+                        Some(s) => s,
+                        None => "STANDARD",
+                    };
+                    println!(
+                        "s3 cp src={} dst={} recursive={} class={} endpoint={} verify_ssl={} region={} profile={} output={} verbose={} color={}",
+                        src,
+                        dst,
+                        sm.flag("recursive"),
+                        class,
+                        ep,
+                        verify,
+                        region,
+                        profile,
+                        output,
+                        verbose,
+                        color
+                    );
+                } else {
+                    let uri = match sm.get_str("uri") {
+                        Some(s) => s,
+                        None => "s3://",
+                    };
+                    println!(
+                        "s3 ls uri={} human={} endpoint={} region={} profile={} verbose={}",
+                        uri,
+                        sm.flag("human"),
+                        ep,
+                        region,
+                        profile,
+                        verbose
+                    );
+                }
+            }
+            None => {}
+        }
+        return;
+    }
+
+    match m.subcommand() {
+        Some((sub, sm)) => {
+            if bytes_eq(svc.as_bytes(), b"cost") {
+                let month = match sm.get_str("month") {
+                    Some(s) => s,
+                    None => "-",
+                };
+                println!(
+                    "plugin cost {} month={} region={} profile={} output={} verbose={}",
+                    sub, month, region, profile, output, verbose
+                );
+            } else {
+                println!(
+                    "service {} {} region={} profile={} output={} verbose={}",
+                    svc, sub, region, profile, output, verbose
+                );
+            }
+        }
+        None => {
+            println!("service {} region={}", svc, region);
+        }
+    }
+}
+
+#[unconfined]
+fn main() {
+    let mut router = DynRouter::for_static(&Rcloud::SPEC, &Rcloud::ANCESTOR)
+        .subcommand_heading("SERVICES & PLUGINS")
+        .loader(BuiltinServices)
+        .loader(PluginRegistry::builtin_demo());
+
+    let (root, dyn_match) = router.parse_env::<Rcloud>();
+    let Rcloud {
+        verbose,
+        quiet,
+        color,
+        profile,
+        region,
+        output,
+        cmd,
+    } = root;
+    let prof = match &profile {
+        Some(p) => p.as_str(),
+        None => "default",
+    };
+
+    if let Some(m) = dyn_match {
+        if !quiet {
+            print_dyn_result(&m, verbose, color, region.as_str(), prof, output.as_str());
+        }
+        return;
+    }
+
+    match cmd {
+        Some(RcloudCmd::Configure(c)) => {
+            let Configure { set_region, list } = c;
+            if !quiet {
+                let reg = match &set_region {
+                    Some(r) => r.as_str(),
+                    None => region.as_str(),
+                };
+                println!("configure profile={} region={} list={}", prof, reg, list);
+            }
+        }
+        Some(RcloudCmd::Completions(comp)) => {
+            let Completions { shell } = comp;
+            let mut out = VecSink::new();
+            router.write_completions(shell, &mut out);
+            write_stdout(out.as_bytes());
+        }
+        None => {
+            let layout = clasp::auto_layout(1, clasp::ColorChoice::Auto);
+            let help = router.render_root_help(&layout);
+            write_stdout(help.as_bytes());
+        }
+    }
+}

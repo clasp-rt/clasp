@@ -1,0 +1,447 @@
+use core::slice::words::find_byte;
+use core::str::{FromStr, from_utf8};
+
+pub trait FromBytes<'a> {
+    fn from_bytes(raw: &'a [u8]) -> Option<Self>;
+
+    fn allows_negative() -> bool {
+        false
+    }
+
+    fn possible_values() -> &'static [&'static str] {
+        &[]
+    }
+
+    fn expected_hint() -> &'static str {
+        ""
+    }
+}
+
+pub trait CountInt: Copy {
+    fn zero() -> Self;
+    fn bump(self) -> Self;
+}
+
+impl CountInt for u8 {
+    fn zero() -> u8 {
+        0
+    }
+
+    fn bump(self) -> u8 {
+        self.saturating_add(1)
+    }
+}
+
+impl CountInt for u16 {
+    fn zero() -> u16 {
+        0
+    }
+
+    fn bump(self) -> u16 {
+        self.saturating_add(1)
+    }
+}
+
+impl CountInt for u32 {
+    fn zero() -> u32 {
+        0
+    }
+
+    fn bump(self) -> u32 {
+        self.saturating_add(1)
+    }
+}
+
+impl CountInt for u64 {
+    fn zero() -> u64 {
+        0
+    }
+
+    fn bump(self) -> u64 {
+        self.saturating_add(1)
+    }
+}
+
+impl CountInt for usize {
+    fn zero() -> usize {
+        0
+    }
+
+    fn bump(self) -> usize {
+        self.saturating_add(1)
+    }
+}
+
+#[derive(Drop)]
+pub struct Slot<T: Drop> {
+    pub val: T,
+    pub seen: bool,
+}
+
+impl<T: Drop> Slot<T> {
+    pub fn new(val: T) -> Slot<T> {
+        Slot { val, seen: false }
+    }
+
+    pub fn into_val(self) -> T {
+        let Slot { val, seen: _ } = self;
+        val
+    }
+
+    pub fn into_parts(self) -> (T, bool) {
+        let Slot { val, seen } = self;
+        (val, seen)
+    }
+}
+
+pub fn parse_bytes<'a, T: FromBytes<'a>>(raw: &'a [u8]) -> Option<T> {
+    T::from_bytes(raw)
+}
+
+pub fn short_eq(spec_short: Option<&str>, ch: u8) -> bool {
+    match spec_short {
+        Some(s) => {
+            let b = s.as_bytes();
+            b.len() > 0 && b[0] == ch
+        }
+        None => false,
+    }
+}
+
+pub fn long_eq(spec_long: Option<&str>, raw: &[u8]) -> bool {
+    match spec_long {
+        Some(s) => bytes_eq(s.as_bytes(), raw),
+        None => false,
+    }
+}
+
+pub fn any_alias_eq(aliases: &[&str], raw: &[u8]) -> bool {
+    for i in 0..aliases.len() {
+        if bytes_eq(aliases[i].as_bytes(), raw) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn bytes_eq(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ true ↔ a.now ≡ b.now }
+{
+    a == b
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
+}
+
+pub fn bytes_eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if i < b.len() {
+            if ascii_lower(a[i]) != ascii_lower(b[i]) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[derive(Clone, Copy)]
+pub struct SplitByte<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    delim: u8,
+    done: bool,
+}
+
+impl<'a> SplitByte<'a> {
+    pub const fn new(bytes: &'a [u8], delim: u8) -> SplitByte<'a> {
+        SplitByte {
+            bytes,
+            pos: 0,
+            delim,
+            done: false,
+        }
+    }
+
+    pub fn next_part(&mut self) -> Option<&'a [u8]> {
+        if self.done {
+            return None;
+        }
+        let len = self.bytes.len();
+        if self.pos > len {
+            self.done = true;
+            return None;
+        }
+        let tail = self.bytes.split_at(self.pos).1;
+        match find_byte(self.delim, tail) {
+            Some(off) => {
+                if off <= tail.len() {
+                    let part = tail.split_at(off).0;
+                    self.pos = self.pos.saturating_add(off).saturating_add(1);
+                    Some(part)
+                } else {
+                    self.done = true;
+                    Some(tail)
+                }
+            }
+            None => {
+                self.done = true;
+                Some(tail)
+            }
+        }
+    }
+}
+
+pub fn parse_env_toggle(raw: &[u8]) -> Option<bool> {
+    if bytes_eq(raw, b"1")
+        || bytes_eq_ignore_ascii_case(raw, b"true")
+        || bytes_eq_ignore_ascii_case(raw, b"yes")
+        || bytes_eq_ignore_ascii_case(raw, b"on")
+    {
+        return Some(true);
+    }
+    if bytes_eq(raw, b"0")
+        || bytes_eq_ignore_ascii_case(raw, b"false")
+        || bytes_eq_ignore_ascii_case(raw, b"no")
+        || bytes_eq_ignore_ascii_case(raw, b"off")
+    {
+        return Some(false);
+    }
+    None
+}
+
+impl<'a> FromBytes<'a> for &'a [u8] {
+    fn from_bytes(raw: &'a [u8]) -> Option<&'a [u8]> {
+        Some(raw)
+    }
+}
+
+impl<'a> FromBytes<'a> for &'a str {
+    fn from_bytes(raw: &'a [u8]) -> Option<&'a str> {
+        match from_utf8(raw) {
+            Ok(s) => Some(s),
+            Err(_) => None,
+        }
+    }
+}
+
+impl<'a> FromBytes<'a> for bool {
+    fn from_bytes(raw: &'a [u8]) -> Option<bool> {
+        parse_env_toggle(raw)
+    }
+}
+
+impl<'a> FromBytes<'a> for char {
+    fn from_bytes(raw: &'a [u8]) -> Option<char> {
+        let Ok(s) = from_utf8(raw) else {
+            return None;
+        };
+        match char::from_str(s) {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+}
+
+impl<'a> FromBytes<'a> for u8 {
+    fn from_bytes(raw: &'a [u8]) -> Option<u8> {
+        let Ok(s) = from_utf8(raw) else {
+            return None;
+        };
+        match u8::from_str(s) {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+}
+
+impl<'a> FromBytes<'a> for u16 {
+    fn from_bytes(raw: &'a [u8]) -> Option<u16> {
+        let Ok(s) = from_utf8(raw) else {
+            return None;
+        };
+        match u16::from_str(s) {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+}
+
+impl<'a> FromBytes<'a> for u32 {
+    fn from_bytes(raw: &'a [u8]) -> Option<u32> {
+        let Ok(s) = from_utf8(raw) else {
+            return None;
+        };
+        match u32::from_str(s) {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+}
+
+impl<'a> FromBytes<'a> for u64 {
+    fn from_bytes(raw: &'a [u8]) -> Option<u64> {
+        let Ok(s) = from_utf8(raw) else {
+            return None;
+        };
+        match u64::from_str(s) {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+}
+
+impl<'a> FromBytes<'a> for u128 {
+    fn from_bytes(raw: &'a [u8]) -> Option<u128> {
+        let Ok(s) = from_utf8(raw) else {
+            return None;
+        };
+        match u128::from_str(s) {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+}
+
+impl<'a> FromBytes<'a> for usize {
+    fn from_bytes(raw: &'a [u8]) -> Option<usize> {
+        let Ok(s) = from_utf8(raw) else {
+            return None;
+        };
+        match usize::from_str(s) {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+}
+
+impl<'a> FromBytes<'a> for i8 {
+    fn from_bytes(raw: &'a [u8]) -> Option<i8> {
+        let Ok(s) = from_utf8(raw) else {
+            return None;
+        };
+        match i8::from_str(s) {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+
+    fn allows_negative() -> bool {
+        true
+    }
+}
+
+impl<'a> FromBytes<'a> for i16 {
+    fn from_bytes(raw: &'a [u8]) -> Option<i16> {
+        let Ok(s) = from_utf8(raw) else {
+            return None;
+        };
+        match i16::from_str(s) {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+
+    fn allows_negative() -> bool {
+        true
+    }
+}
+
+impl<'a> FromBytes<'a> for i32 {
+    fn from_bytes(raw: &'a [u8]) -> Option<i32> {
+        let Ok(s) = from_utf8(raw) else {
+            return None;
+        };
+        match i32::from_str(s) {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+
+    fn allows_negative() -> bool {
+        true
+    }
+}
+
+impl<'a> FromBytes<'a> for i64 {
+    fn from_bytes(raw: &'a [u8]) -> Option<i64> {
+        let Ok(s) = from_utf8(raw) else {
+            return None;
+        };
+        match i64::from_str(s) {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+
+    fn allows_negative() -> bool {
+        true
+    }
+}
+
+impl<'a> FromBytes<'a> for i128 {
+    fn from_bytes(raw: &'a [u8]) -> Option<i128> {
+        let Ok(s) = from_utf8(raw) else {
+            return None;
+        };
+        match i128::from_str(s) {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+
+    fn allows_negative() -> bool {
+        true
+    }
+}
+
+impl<'a> FromBytes<'a> for isize {
+    fn from_bytes(raw: &'a [u8]) -> Option<isize> {
+        let Ok(s) = from_utf8(raw) else {
+            return None;
+        };
+        match isize::from_str(s) {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+
+    fn allows_negative() -> bool {
+        true
+    }
+}
+
+impl<'a> FromBytes<'a> for f32 {
+    fn from_bytes(raw: &'a [u8]) -> Option<f32> {
+        let Ok(s) = from_utf8(raw) else {
+            return None;
+        };
+        match f32::from_str(s) {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+
+    fn allows_negative() -> bool {
+        true
+    }
+}
+
+impl<'a> FromBytes<'a> for f64 {
+    fn from_bytes(raw: &'a [u8]) -> Option<f64> {
+        let Ok(s) = from_utf8(raw) else {
+            return None;
+        };
+        match f64::from_str(s) {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+
+    fn allows_negative() -> bool {
+        true
+    }
+}

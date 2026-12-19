@@ -1,0 +1,711 @@
+use clasp::{VecSink, bytes_eq, clasp};
+use clasp_complete::Shell;
+use clasp_core::{ErrorKind, FromBytes};
+use clasp_fmt::LayoutConfig;
+use crate::{
+    CommandLoader, CommandSummary, DynArg, DynCommand, DynOutcome, DynRouter, DynRule, ValueSource,
+    write_dyn_completions,
+};
+use std::cell::Cell;
+use std::rc::Rc;
+
+fn check(cond: bool) {
+    if !cond {
+        abort();
+    }
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.len() == 0 {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let limit = haystack.len() - needle.len() + 1;
+    for i in 0..limit {
+        let mut ok = true;
+        for j in 0..needle.len() {
+            if j < haystack.len() - i {
+                if haystack[i + j] != needle[j] {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_port(raw: &[u8]) -> Result<(), &'static str> {
+    let Some(p) = u16::from_bytes(raw) else {
+        return Err("port must be an integer 1..=65535");
+    };
+    if p == 0 {
+        return Err("port must be >= 1");
+    }
+    Ok(())
+}
+
+#[derive(Drop)]
+struct CountingLoader {
+    loads: Rc<Cell<u32>>,
+}
+
+impl CommandLoader for CountingLoader {
+    fn list_commands(&self) -> Vec<CommandSummary> {
+        vec![
+            CommandSummary::new("s3", "Object storage service").alias("storage"),
+            CommandSummary::new("ec2", "Compute service"),
+        ]
+    }
+
+    fn load_command(&self, name: &str) -> Option<DynCommand> {
+        if bytes_eq(name.as_bytes(), b"s3") {
+            self.loads.set(self.loads.get().saturating_add(1));
+            let cp = DynCommand::new("cp")
+                .visible_alias("copy")
+                .about("Copy objects between buckets and local files")
+                .long_about("Detailed S3 copy documentation.")
+                .after_help("Example: aws s3 cp a b")
+                .arg(
+                    DynArg::flag("recursive")
+                        .short(b'R')
+                        .long("recursive")
+                        .heading("STORAGE OPTIONS")
+                        .help("Copy directories recursively"),
+                )
+                .arg(
+                    DynArg::opt("class")
+                        .long("storage-class")
+                        .choices(&["STANDARD", "GLACIER"])
+                        .ignore_case(true)
+                        .default_value("STANDARD")
+                        .help("Storage class"),
+                )
+                .arg(DynArg::pos("src").help("Source URI or path"))
+                .arg(DynArg::pos("dst").help("Destination URI or path"));
+            return Some(
+                DynCommand::new("s3")
+                    .about("Object storage service")
+                    .arg(
+                        DynArg::opt("endpoint")
+                            .long("endpoint-url")
+                            .global(true)
+                            .help("Override S3 endpoint URL"),
+                    )
+                    .subcommand(cp)
+                    .subcommand_required(true),
+            );
+        }
+        if bytes_eq(name.as_bytes(), b"ec2") {
+            self.loads.set(self.loads.get().saturating_add(1));
+            return Some(DynCommand::new("ec2").about("Compute service"));
+        }
+        None
+    }
+}
+
+#[test]
+fn standalone_dyn_command_parses_globals_choices_rules_and_lazy_loader() {
+    let loads = Rc::new(Cell::new(0u32));
+    let app = DynCommand::new("aws")
+        .version("2.0.0")
+        .about("Unified Cloud CLI")
+        .subcommand_heading("SERVICES")
+        .arg(
+            DynArg::count("verbose")
+                .short(b'v')
+                .long("verbose")
+                .global(true)
+                .help("Increase verbosity"),
+        )
+        .arg(
+            DynArg::flag("quiet")
+                .short(b'q')
+                .long("quiet")
+                .global(true)
+                .help("Quiet mode"),
+        )
+        .arg(
+            DynArg::toggle("pager", "cli-pager", "no-cli-pager", true)
+                .global(true)
+                .help("Enable output pager"),
+        )
+        .arg(
+            DynArg::opt("output")
+                .short(b'o')
+                .long("output")
+                .choices(&["json", "text", "table"])
+                .default_value("json")
+                .global(true)
+                .help("Output format"),
+        )
+        .rule(DynRule::conflict("quiet", "verbose"))
+        .loader(CountingLoader {
+            loads: loads.clone(),
+        });
+
+    let layout = LayoutConfig::plain(80);
+    let help_args: [&[u8]; 1] = [b"--help"];
+    match app.try_parse_slice(&help_args, &layout) {
+        Err(DynOutcome::Help(text)) => {
+            check(contains(text.as_bytes(), b"SERVICES:"));
+            check(contains(text.as_bytes(), b"s3"));
+            check(contains(text.as_bytes(), b"ec2"));
+        }
+        _ => abort(),
+    }
+    check(loads.get() == 0);
+
+    let run_args: [&[u8]; 12] = [
+        b"-vv",
+        b"storage",
+        b"--endpoint-url",
+        b"https://s3.local",
+        b"copy",
+        b"--recursive",
+        b"--storage-class",
+        b"glacier",
+        b"-v",
+        b"--no-cli-pager",
+        b"s3://b/k",
+        b"./out",
+    ];
+    let Ok(m) = app.try_parse_slice(&run_args, &layout) else {
+        abort();
+    };
+    check(loads.get() == 1);
+    check(m.count("verbose") == 3);
+    check(!m.toggle("pager"));
+    check(m.source("pager") == Some(ValueSource::Cli));
+    check(m.source("output") == Some(ValueSource::Default));
+    check(match m.get_str("output") {
+        Some(s) => bytes_eq(s.as_bytes(), b"json"),
+        None => false,
+    });
+    match m.subcommand() {
+        Some((sname, sm)) => {
+            check(bytes_eq(sname.as_bytes(), b"s3"));
+            check(match sm.get_str("endpoint") {
+                Some(s) => bytes_eq(s.as_bytes(), b"https://s3.local"),
+                None => false,
+            });
+            match sm.subcommand() {
+                Some((cname, cm)) => {
+                    check(bytes_eq(cname.as_bytes(), b"cp"));
+                    check(cm.flag("recursive"));
+                    check(match cm.get_str("class") {
+                        Some(s) => bytes_eq(s.as_bytes(), b"glacier"),
+                        None => false,
+                    });
+                    check(match cm.get_str("src") {
+                        Some(s) => bytes_eq(s.as_bytes(), b"s3://b/k"),
+                        None => false,
+                    });
+                    check(match cm.get_str("dst") {
+                        Some(s) => bytes_eq(s.as_bytes(), b"./out"),
+                        None => false,
+                    });
+                }
+                None => abort(),
+            }
+        }
+        None => abort(),
+    }
+
+    let help_sub: [&[u8]; 3] = [b"help", b"s3", b"cp"];
+    match app.try_parse_slice(&help_sub, &layout) {
+        Err(DynOutcome::Help(text)) => {
+            check(contains(text.as_bytes(), b"Detailed S3 copy documentation."));
+            check(contains(text.as_bytes(), b"Example: aws s3 cp a b"));
+        }
+        _ => abort(),
+    }
+
+    let short_h: [&[u8]; 3] = [b"s3", b"cp", b"-h"];
+    match app.try_parse_slice(&short_h, &layout) {
+        Err(DynOutcome::Help(text)) => {
+            check(contains(text.as_bytes(), b"Copy objects between"));
+            check(!contains(text.as_bytes(), b"Example: aws s3 cp a b"));
+        }
+        _ => abort(),
+    }
+
+    let bad_choice: [&[u8]; 2] = [b"--output", b"xml"];
+    match app.try_parse_slice(&bad_choice, &layout) {
+        Err(DynOutcome::Error(e)) => {
+            check(e.kind == ErrorKind::InvalidValue);
+            check(contains(e.detail.as_bytes(), b"json, text, table"));
+            check(e.usage.is_some());
+        }
+        _ => abort(),
+    }
+
+    let conflict_args: [&[u8]; 6] = [b"-q", b"s3", b"cp", b"-v", b"a", b"b"];
+    match app.try_parse_slice(&conflict_args, &layout) {
+        Err(DynOutcome::Error(e)) => check(e.kind == ErrorKind::Conflict),
+        _ => abort(),
+    }
+
+    let typo_args: [&[u8]; 1] = [b"s4"];
+    match app.try_parse_slice(&typo_args, &layout) {
+        Err(DynOutcome::Error(e)) => {
+            check(e.kind == ErrorKind::UnknownCommand);
+            check(match &e.suggestion {
+                Some(s) => bytes_eq(s.as_bytes(), b"s3"),
+                None => false,
+            });
+        }
+        _ => abort(),
+    }
+
+    let mut comp = VecSink::new();
+    write_dyn_completions(Shell::Fish, &app, &mut comp);
+    check(contains(comp.as_bytes(), b"complete -c aws"));
+    check(contains(comp.as_bytes(), b"-l no-cli-pager"));
+}
+
+#[test]
+fn external_subcommands_pass_raw_args_and_non_utf8_through() {
+    let app = DynCommand::new("kubectl")
+        .arg(DynArg::count("verbose").short(b'v').global(true))
+        .allow_external_subcommands(true);
+    let args: [&[u8]; 5] = [b"-v", b"my-plugin", b"--weird=1", b"-xyz", b"arg"];
+    let Ok(m) = app.try_parse_slice(&args, &LayoutConfig::plain(80)) else {
+        abort();
+    };
+    check(m.count("verbose") == 1);
+    match m.external_subcommand() {
+        Some((name, rest)) => {
+            check(bytes_eq(name.as_bytes(), b"my-plugin"));
+            if rest.len() != 3 {
+                abort();
+            }
+            check(bytes_eq(rest[0].as_slice(), b"--weird=1"));
+            check(bytes_eq(rest[1].as_slice(), b"-xyz"));
+            check(bytes_eq(rest[2].as_slice(), b"arg"));
+        }
+        None => abort(),
+    }
+
+    let raw_args: [&[u8]; 2] = [b"\xffcmd", b"\xfeval"];
+    let Ok(rm) = app.try_parse_slice(&raw_args, &LayoutConfig::plain(80)) else {
+        abort();
+    };
+    match rm.external_subcommand_raw() {
+        Some((name, rest)) => {
+            check(bytes_eq(name, b"\xffcmd"));
+            if rest.len() != 1 {
+                abort();
+            }
+            check(bytes_eq(rest[0].as_slice(), b"\xfeval"));
+        }
+        None => abort(),
+    }
+}
+
+#[test]
+fn dyn_edge_cases_delims_num_args_require_equals_validators_hyphen_and_trailing() {
+    let layout = LayoutConfig::plain(80);
+    let app = DynCommand::new("edge")
+        .allow_negative_numbers(true)
+        .arg(
+            DynArg::opt("port")
+                .short(b'p')
+                .long("port")
+                .validator(validate_port),
+        )
+        .arg(
+            DynArg::opt("color")
+                .long("color")
+                .require_equals(true)
+                .default_missing_value("always"),
+        )
+        .arg(
+            DynArg::opt_multi("tags")
+                .short(b't')
+                .long("tags")
+                .value_delimiter(b','),
+        )
+        .arg(DynArg::opt_multi("point").long("point").num_args_exact(2))
+        .arg(
+            DynArg::opt("pat")
+                .long("pattern")
+                .allow_hyphen_values(true)
+                .overrides_self(true),
+        )
+        .arg(DynArg::pos("delta").required(false))
+        .arg(DynArg::pos_variadic("after").last(true));
+
+    let good: [&[u8]; 14] = [
+        b"-p=8080",
+        b"--color",
+        b"-t",
+        b"a,b,c",
+        b"--point",
+        b"-10",
+        b"20",
+        b"--pattern",
+        b"-first",
+        b"--pattern",
+        b"--second",
+        b"-5",
+        b"--",
+        b"--raw-flag",
+    ];
+    let Ok(m) = app.try_parse_slice(&good, &layout) else {
+        abort();
+    };
+    check(m.get_one::<u16>("port") == Some(8080));
+    check(match m.get_str("color") {
+        Some(s) => bytes_eq(s.as_bytes(), b"always"),
+        None => false,
+    });
+    let tags = m.get_many_str("tags");
+    if tags.len() != 3 {
+        abort();
+    }
+    check(bytes_eq(tags[2].as_bytes(), b"c"));
+    let pts = m.get_many_str("point");
+    if pts.len() != 2 {
+        abort();
+    }
+    check(bytes_eq(pts[0].as_bytes(), b"-10"));
+    check(bytes_eq(pts[1].as_bytes(), b"20"));
+    check(match m.get_str("pat") {
+        Some(s) => bytes_eq(s.as_bytes(), b"--second"),
+        None => false,
+    });
+    check(m.get_one::<i32>("delta") == Some(-5));
+    let after = m.get_many_str("after");
+    if after.len() != 1 {
+        abort();
+    }
+    check(bytes_eq(after[0].as_bytes(), b"--raw-flag"));
+
+    let bad_port: [&[u8]; 2] = [b"-p", b"0"];
+    match app.try_parse_slice(&bad_port, &layout) {
+        Err(DynOutcome::Error(e)) => {
+            check(e.kind == ErrorKind::InvalidValue);
+            check(contains(e.detail.as_bytes(), b"port must be >= 1"));
+        }
+        _ => abort(),
+    }
+
+    let dup_port: [&[u8]; 4] = [b"-p", b"80", b"-p", b"443"];
+    match app.try_parse_slice(&dup_port, &layout) {
+        Err(DynOutcome::Error(e)) => check(e.kind == ErrorKind::DuplicateArg),
+        _ => abort(),
+    }
+
+    let few_pts: [&[u8]; 3] = [b"--point", b"10", b"-p"];
+    match app.try_parse_slice(&few_pts, &layout) {
+        Err(DynOutcome::Error(e)) => check(e.kind == ErrorKind::TooFewValues),
+        _ => abort(),
+    }
+
+    let runner = DynCommand::new("run")
+        .trailing_var_arg(true)
+        .arg(DynArg::flag("dry").short(b'n'))
+        .arg(DynArg::pos_variadic("argv"));
+    let run_args: [&[u8]; 5] = [b"-n", b"echo", b"-e", b"--help", b"--"];
+    let Ok(rm) = runner.try_parse_slice(&run_args, &layout) else {
+        abort();
+    };
+    check(rm.flag("dry"));
+    let argv = rm.get_many_str("argv");
+    if argv.len() != 4 {
+        abort();
+    }
+    check(bytes_eq(argv[0].as_bytes(), b"echo"));
+    check(bytes_eq(argv[2].as_bytes(), b"--help"));
+}
+
+clasp! {
+    app HybridRoot ("rcloud", version = "0.1.0", about = "Hybrid cloud CLI") {
+        global count  verbose (-v, --verbose): u8 "Increase verbosity";
+        global flag   quiet   (-q, --quiet)       "Quiet mode";
+        global opt    region  (-r, --region): String = String::from("us-east-1") "Region";
+
+        rules {
+            conflicts(quiet, verbose);
+        }
+
+        subcommand cmd: Option<HybridStaticCmd> {
+            cmd Ping ("ping") "Static built-in command" {
+                flag fast (-f, --fast) "Fast mode";
+            }
+        }
+    }
+}
+
+#[test]
+fn hybrid_router_shares_static_globals_with_lazy_dyn_subcommands() {
+    let loads = Rc::new(Cell::new(0u32));
+    let mut router = DynRouter::for_static(&HybridRoot::SPEC, &HybridRoot::ANCESTOR)
+        .subcommand_heading("SERVICES")
+        .loader(CountingLoader {
+            loads: loads.clone(),
+        });
+
+    let layout = LayoutConfig::plain(80);
+    let help_args: [&[u8]; 1] = [b"--help"];
+    match router.try_parse_slice::<HybridRoot>(&help_args, layout) {
+        Err(DynOutcome::Help(text)) => {
+            check(contains(text.as_bytes(), b"ping"));
+            check(contains(text.as_bytes(), b"SERVICES:"));
+            check(contains(text.as_bytes(), b"s3"));
+            check(contains(text.as_bytes(), b"[default: us-east-1]"));
+        }
+        _ => abort(),
+    }
+    check(loads.get() == 0);
+
+    let help_sub: [&[u8]; 3] = [b"help", b"s3", b"cp"];
+    match router.try_parse_slice::<HybridRoot>(&help_sub, layout) {
+        Err(DynOutcome::Help(text)) => {
+            check(contains(text.as_bytes(), b"rcloud s3 cp"));
+            check(contains(text.as_bytes(), b"STORAGE OPTIONS:"));
+            check(contains(text.as_bytes(), b"GLOBAL OPTIONS:"));
+            check(contains(text.as_bytes(), b"--endpoint-url"));
+            check(contains(text.as_bytes(), b"--region"));
+        }
+        _ => abort(),
+    }
+
+    let help_static: [&[u8]; 2] = [b"help", b"ping"];
+    match router.try_parse_slice::<HybridRoot>(&help_static, layout) {
+        Err(DynOutcome::Help(text)) => {
+            check(contains(text.as_bytes(), b"rcloud ping"));
+            check(contains(text.as_bytes(), b"--fast"));
+        }
+        _ => abort(),
+    }
+
+    let run_args: [&[u8]; 9] = [
+        b"-v",
+        b"s3",
+        b"cp",
+        b"--recursive",
+        b"-v",
+        b"-r",
+        b"eu-west-1",
+        b"src.txt",
+        b"dst.txt",
+    ];
+    let Ok((root, maybe_dyn)) = router.try_parse_slice::<HybridRoot>(&run_args, layout) else {
+        abort();
+    };
+    let HybridRoot {
+        verbose,
+        quiet,
+        region,
+        cmd,
+    } = root;
+    check(verbose == 2);
+    check(!quiet);
+    check(bytes_eq(region.as_bytes(), b"eu-west-1"));
+    check(cmd.is_none());
+    let Some(sm) = maybe_dyn else {
+        abort();
+    };
+    check(bytes_eq(sm.command_name().as_bytes(), b"s3"));
+
+    let conflict: [&[u8]; 6] = [b"-q", b"s3", b"cp", b"-v", b"a", b"b"];
+    match router.try_parse_slice::<HybridRoot>(&conflict, layout) {
+        Err(DynOutcome::Error(e)) => check(e.kind == ErrorKind::Conflict),
+        _ => abort(),
+    }
+
+    let typo_flag: [&[u8]; 3] = [b"s3", b"cp", b"--regin"];
+    match router.try_parse_slice::<HybridRoot>(&typo_flag, layout) {
+        Err(DynOutcome::Error(e)) => {
+            check(e.kind == ErrorKind::UnknownFlag);
+            check(match &e.suggestion {
+                Some(s) => bytes_eq(s.as_bytes(), b"region"),
+                None => false,
+            });
+        }
+        _ => abort(),
+    }
+
+    let typo_cmd: [&[u8]; 1] = [b"s4"];
+    match router.try_parse_slice::<HybridRoot>(&typo_cmd, layout) {
+        Err(DynOutcome::Error(e)) => {
+            check(e.kind == ErrorKind::UnknownCommand);
+            check(match &e.suggestion {
+                Some(s) => bytes_eq(s.as_bytes(), b"s3"),
+                None => false,
+            });
+        }
+        _ => abort(),
+    }
+
+    let help_flag: [&[u8]; 2] = [b"help", b"--help"];
+    match router.try_parse_slice::<HybridRoot>(&help_flag, layout) {
+        Err(DynOutcome::Help(text)) => check(contains(text.as_bytes(), b"SERVICES:")),
+        _ => abort(),
+    }
+
+    let help_sub_h: [&[u8]; 3] = [b"help", b"s3", b"-h"];
+    match router.try_parse_slice::<HybridRoot>(&help_sub_h, layout) {
+        Err(DynOutcome::Help(text)) => check(contains(text.as_bytes(), b"rcloud s3")),
+        _ => abort(),
+    }
+
+    let mut bash_h = VecSink::new();
+    router.write_completions(Shell::Bash, &mut bash_h);
+    let bh = bash_h.as_bytes();
+    check(contains(bh, b") ((i++)) ;;"));
+    check(contains(bh, b"rcloud_s3|rcloud_storage)"));
+
+    let mut zsh_h = VecSink::new();
+    router.write_completions(Shell::Zsh, &mut zsh_h);
+    let zh = zsh_h.as_bytes();
+    check(contains(zh, b"--region[Region]:region:"));
+    check(contains(zh, b"--verbose[Increase verbosity]"));
+
+    let mut fish_h = VecSink::new();
+    router.write_completions(Shell::Fish, &mut fish_h);
+    let fh = fish_h.as_bytes();
+    check(contains(
+        fh,
+        b"__fish_seen_subcommand_from s3 storage; and __fish_seen_subcommand_from cp copy",
+    ));
+}
+
+clasp! {
+    app DynOnlyRoot ("dyn-cli", version = "0.1.0", about = "Root with only dynamic commands") {
+        global flag debug (-d, --debug), env = "DYN_DEBUG" "Enable debug";
+        global opt token (--token): Option<String>, require_equals, alias = "tok" "Auth token";
+    }
+}
+
+#[test]
+fn dyn_bugfix_regressions_num_args_attached_spillback_help_and_router() {
+    let layout = LayoutConfig::plain(80);
+
+    let cmd = DynCommand::new("my-dyn")
+        .arg(
+            DynArg::opt("opt0")
+                .long("opt0")
+                .num_args(0, 1)
+                .required(true),
+        )
+        .arg(DynArg::opt_multi("pair").long("pair").num_args(1, 2))
+        .arg(
+            DynArg::opt_multi("flags")
+                .long("flags")
+                .num_args(1, 0)
+                .allow_hyphen_values(true),
+        )
+        .arg(DynArg::pos("file").required(false).heading("INPUTS"))
+        .arg(DynArg::pos("tail").required(false).last(true));
+
+    let a1: [&[u8]; 3] = [b"--opt0", b"--pair=one", b"file.txt"];
+    let Ok(m1) = cmd.try_parse_slice(&a1, &layout) else {
+        abort();
+    };
+    check(m1.seen("opt0"));
+    check(m1.source("opt0") == Some(ValueSource::Cli));
+    check(m1.get_str("opt0").is_none());
+    let pairs = m1.get_many_str("pair");
+    if pairs.len() != 1 {
+        abort();
+    }
+    check(bytes_eq(pairs[0].as_bytes(), b"one"));
+    check(match m1.get_str("file") {
+        Some(s) => bytes_eq(s.as_bytes(), b"file.txt"),
+        None => false,
+    });
+
+    let a2: [&[u8]; 6] = [b"--opt0", b"--flags", b"-x", b"-y", b"--", b"post"];
+    let Ok(m2) = cmd.try_parse_slice(&a2, &layout) else {
+        abort();
+    };
+    let fls = m2.get_many_str("flags");
+    if fls.len() != 2 {
+        abort();
+    }
+    check(bytes_eq(fls[0].as_bytes(), b"-x"));
+    check(bytes_eq(fls[1].as_bytes(), b"-y"));
+    check(match m2.get_str("tail") {
+        Some(s) => bytes_eq(s.as_bytes(), b"post"),
+        None => false,
+    });
+
+    let spill: [&[u8]; 4] = [b"--opt0", b"--", b"one", b"extra"];
+    match cmd.try_parse_slice(&spill, &layout) {
+        Err(DynOutcome::Error(e)) => check(e.kind == ErrorKind::UnexpectedPositional),
+        _ => abort(),
+    }
+
+    let help_txt = cmd.render_help(&layout);
+    check(contains(help_txt.as_bytes(), b"INPUTS:"));
+    check(contains(help_txt.as_bytes(), b"[file]"));
+    check(contains(help_txt.as_bytes(), b"ARGS:"));
+
+    let mut dbash = VecSink::new();
+    write_dyn_completions(Shell::Bash, &cmd, &mut dbash);
+    let db = dbash.as_bytes();
+    check(contains(db, b"_my_dyn_completions()"));
+    check(contains(db, b"complete -F _my_dyn_completions my-dyn"));
+    check(contains(db, b"--pair|--flags) ((i++)) ;;"));
+
+    let mut dzsh = VecSink::new();
+    write_dyn_completions(Shell::Zsh, &cmd, &mut dzsh);
+    check(contains(dzsh.as_bytes(), b"_my_dyn()"));
+    check(contains(dzsh.as_bytes(), b":pair:"));
+
+    let loads = Rc::new(Cell::new(0u32));
+    let mut router = DynRouter::for_static(&DynOnlyRoot::SPEC, &DynOnlyRoot::ANCESTOR).loader(
+        CountingLoader {
+            loads: loads.clone(),
+        },
+    );
+
+    let root_help = router.render_root_help(&layout);
+    check(contains(root_help.as_bytes(), b"[aliases: storage]"));
+
+    let miss_cmd: [&[u8]; 1] = [b"s4"];
+    match router.try_parse_slice::<DynOnlyRoot>(&miss_cmd, layout) {
+        Err(DynOutcome::Error(e)) => {
+            check(e.kind == ErrorKind::UnknownCommand);
+            check(match &e.suggestion {
+                Some(s) => bytes_eq(s.as_bytes(), b"s3"),
+                None => false,
+            });
+            check(match &e.usage {
+                Some(u) => contains(u.as_bytes(), b"[COMMAND]"),
+                None => false,
+            });
+        }
+        _ => abort(),
+    }
+
+    let flag_cmd: [&[u8]; 1] = [b"--s3"];
+    match router.try_parse_slice::<DynOnlyRoot>(&flag_cmd, layout) {
+        Err(DynOutcome::Error(e)) => {
+            check(e.kind == ErrorKind::UnknownFlag);
+            check(match &e.suggestion {
+                Some(s) => bytes_eq(s.as_bytes(), b"s3"),
+                None => false,
+            });
+        }
+        _ => abort(),
+    }
+
+    let dyn_sub_help: [&[u8]; 2] = [b"help", b"s3"];
+    match router.try_parse_slice::<DynOnlyRoot>(&dyn_sub_help, layout) {
+        Err(DynOutcome::Help(h)) => {
+            check(contains(h.as_bytes(), b"--token=<token>"));
+            check(contains(h.as_bytes(), b"[aliases: tok]"));
+            check(contains(h.as_bytes(), b"[env: DYN_DEBUG]"));
+        }
+        _ => abort(),
+    }
+}

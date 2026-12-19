@@ -1,0 +1,153 @@
+use clasp_core::{ByteSink, FromBytes};
+use core::marker::PhantomData;
+use std::ffi::{OsString, RefOsStr};
+use std::io;
+use std::path::PathBuf;
+
+#[derive_where(Clone, Copy)]
+pub struct Parser<T>(PhantomData<T>);
+
+impl<T> Parser<T> {
+    pub const fn new() -> Parser<T> {
+        Parser(PhantomData)
+    }
+}
+
+pub trait ParseStd<'a, T> {
+    fn parse_val(&self, raw: &'a [u8]) -> Option<T>;
+    fn allows_negative(&self) -> bool;
+    fn possible_values(&self) -> &'static [&'static str];
+    fn expected_hint(&self) -> &'static str;
+}
+
+impl Parser<String> {
+    pub fn parse_val(&self, raw: &[u8]) -> Option<String> {
+        match String::from_utf8(raw.to_vec()) {
+            Ok(s) => Some(s),
+            Err(_) => None,
+        }
+    }
+
+    pub fn allows_negative(&self) -> bool {
+        false
+    }
+
+    pub fn possible_values(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    pub fn expected_hint(&self) -> &'static str {
+        ""
+    }
+}
+
+impl Parser<PathBuf> {
+    pub fn parse_val(&self, raw: &[u8]) -> Option<PathBuf> {
+        Some(PathBuf::from(RefOsStr::from_bytes(raw)))
+    }
+
+    pub fn allows_negative(&self) -> bool {
+        false
+    }
+
+    pub fn possible_values(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    pub fn expected_hint(&self) -> &'static str {
+        ""
+    }
+}
+
+impl Parser<OsString> {
+    pub fn parse_val(&self, raw: &[u8]) -> Option<OsString> {
+        Some(RefOsStr::from_bytes(raw).to_os_string())
+    }
+
+    pub fn allows_negative(&self) -> bool {
+        false
+    }
+
+    pub fn possible_values(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    pub fn expected_hint(&self) -> &'static str {
+        ""
+    }
+}
+
+impl<'a, T: FromBytes<'a>> ParseStd<'a, T> for Parser<T> {
+    fn parse_val(&self, raw: &'a [u8]) -> Option<T> {
+        T::from_bytes(raw)
+    }
+
+    fn allows_negative(&self) -> bool {
+        T::allows_negative()
+    }
+
+    fn possible_values(&self) -> &'static [&'static str] {
+        T::possible_values()
+    }
+
+    fn expected_hint(&self) -> &'static str {
+        T::expected_hint()
+    }
+}
+
+pub fn pick_detail(hint: &'static str, fallback: &'static str) -> &'static str {
+    if hint.len() > 0 { hint } else { fallback }
+}
+
+pub const fn delim_byte(ch: char) -> u8 {
+    let code = ch as u32;
+    if code < 128 { code as u8 } else { b',' }
+}
+
+#[derive(Drop)]
+pub struct VecSink {
+    buf: Vec<u8>,
+}
+
+impl VecSink {
+    pub fn new() -> VecSink {
+        VecSink { buf: Vec::new() }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.buf.as_slice()
+    }
+}
+
+impl ByteSink for VecSink {
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_bytes(bytes);
+    }
+}
+
+#[unconfined]
+pub fn write_fd(fd: u32, mut bytes: &[u8]) {
+    while bytes.len() > 0 {
+        match io::write(fd, bytes) {
+            Ok(0) => return,
+            Ok(n) => {
+                if n <= bytes.len() {
+                    bytes = bytes.split_at(n).1;
+                } else {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+#[unconfined]
+pub fn write_stdout(bytes: &[u8]) {
+    write_fd(1, bytes);
+}
+
+#[unconfined]
+pub fn write_stderr(bytes: &[u8]) {
+    write_fd(2, bytes);
+}

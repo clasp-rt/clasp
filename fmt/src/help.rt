@@ -1,0 +1,1331 @@
+use clasp_core::{
+    AncestorSpec, AppSpec, ArgKind, ByteSink, Error, ErrorKind, Spec, bytes_eq,
+    bytes_eq_ignore_ascii_case, write_usage_line,
+};
+use crate::ansi::{MeasureSink, visible_width};
+use crate::columns::{ColumnMeasure, LayoutConfig, Theme, write_row_with_meta, write_spaces};
+use crate::wrap::{WrapConfig, write_wrapped, write_wrapped_from_col};
+
+fn has_short(specs: &[Spec], ch: u8) -> bool {
+    for i in 0..specs.len() {
+        if let Some(s) = specs[i].short_byte() {
+            if s == ch {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_short_in_chain(spec: &'static AppSpec, ch: u8) -> bool {
+    if has_short(spec.args, ch) || has_short(spec.globals, ch) {
+        return true;
+    }
+    let mut anc = spec.parent;
+    for _ in 0..16 {
+        let Some(node) = anc else {
+            break;
+        };
+        if has_short(node.globals, ch) {
+            return true;
+        }
+        anc = node.parent;
+    }
+    false
+}
+
+fn specs_shadow(specs: &[Spec], candidate: &Spec) -> bool {
+    for i in 0..specs.len() {
+        if let Some(clg) = candidate.long {
+            if let Some(slg) = specs[i].long {
+                if bytes_eq(slg.as_bytes(), clg.as_bytes()) {
+                    return true;
+                }
+            }
+        } else if let Some(csh) = candidate.short_byte() {
+            if specs[i].short_byte() == Some(csh) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_global_shadowed_at(spec: &'static AppSpec, depth: usize, candidate: &Spec) -> bool {
+    if specs_shadow(spec.args, candidate) || specs_shadow(spec.globals, candidate) {
+        return true;
+    }
+    let mut anc = spec.parent;
+    for d in 0..16 {
+        if d >= depth {
+            break;
+        }
+        let Some(node) = anc else {
+            break;
+        };
+        if specs_shadow(node.globals, candidate) {
+            return true;
+        }
+        anc = node.parent;
+    }
+    false
+}
+
+fn has_options(specs: &[Spec]) -> bool {
+    for i in 0..specs.len() {
+        if specs[i].hidden {
+            continue;
+        }
+        match specs[i].kind {
+            ArgKind::Pos { .. } => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
+fn has_visible_options_in_chain(spec: &'static AppSpec) -> bool {
+    if has_options(spec.args) || has_options(spec.globals) {
+        return true;
+    }
+    let mut anc = spec.parent;
+    for _ in 0..16 {
+        let Some(node) = anc else {
+            break;
+        };
+        if has_options(node.globals) {
+            return true;
+        }
+        anc = node.parent;
+    }
+    false
+}
+
+fn has_unheaded_positionals(specs: &[Spec]) -> bool {
+    for i in 0..specs.len() {
+        if specs[i].hidden || specs[i].heading.is_some() {
+            continue;
+        }
+        match specs[i].kind {
+            ArgKind::Pos { .. } => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn has_visible_commands(spec: &'static AppSpec) -> bool {
+    for i in 0..spec.commands.len() {
+        if !spec.commands[i].hidden {
+            return true;
+        }
+    }
+    false
+}
+
+fn write_chain<W: ByteSink>(spec: &'static AppSpec, out: &mut W) {
+    let mut stack: [Option<&'static str>; 16] = [None; 16];
+    let mut depth: usize = 0;
+    let mut cur: Option<&'static AncestorSpec> = spec.parent;
+    for _ in 0..16 {
+        let Some(node) = cur else {
+            break;
+        };
+        if depth < 16 {
+            stack[depth] = Some(node.name);
+            depth += 1;
+        }
+        cur = node.parent;
+    }
+    for i in 0..depth {
+        if depth > 0 && i < depth {
+            let idx = depth - 1 - i;
+            if idx < 16 {
+                if let Some(name) = stack[idx] {
+                    out.write_str(name);
+                    out.write_byte(b' ');
+                }
+            }
+        }
+    }
+    out.write_str(spec.name);
+}
+
+fn write_heading<W: ByteSink>(title: &str, theme: &Theme, out: &mut W) {
+    out.write_str(theme.header);
+    out.write_str(title);
+    let b = title.as_bytes();
+    if b.len() == 0 || b[b.len() - 1] != b':' {
+        out.write_byte(b':');
+    }
+    out.write_str(theme.reset);
+    out.write_byte(b'\n');
+}
+
+fn strip_prefix_bytes<'a>(b: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    if b.len() < prefix.len() {
+        return None;
+    }
+    for i in 0..prefix.len() {
+        if b[i] != prefix[i] {
+            return None;
+        }
+    }
+    Some(b.split_at(prefix.len()).1)
+}
+
+fn strip_suffix_bytes<'a>(b: &'a [u8], suffix: &[u8]) -> Option<&'a [u8]> {
+    if b.len() < suffix.len() {
+        return None;
+    }
+    let start = b.len() - suffix.len();
+    for i in 0..suffix.len() {
+        if start + i < b.len() {
+            if b[start + i] != suffix[i] {
+                return None;
+            }
+        }
+    }
+    Some(b.split_at(start).0)
+}
+
+#[inline(never)]
+pub fn clean_default_display<'a>(
+    def: &'a str,
+    possible_values: &'static [&'static str],
+) -> &'a [u8] {
+    let b = def.as_bytes();
+    if let Some(rest) = strip_prefix_bytes(b, b"String::from(\"") {
+        if let Some(inner) = strip_suffix_bytes(rest, b"\")") {
+            return inner;
+        }
+    }
+    if let Some(rest) = strip_prefix_bytes(b, b"PathBuf::from(\"") {
+        if let Some(inner) = strip_suffix_bytes(rest, b"\")") {
+            return inner;
+        }
+    }
+    if let Some(rest) = strip_prefix_bytes(b, b"OsString::from(\"") {
+        if let Some(inner) = strip_suffix_bytes(rest, b"\")") {
+            return inner;
+        }
+    }
+    if b.len() >= 2 && b[0] == b'"' && b[b.len() - 1] == b'"' {
+        let mid = b.split_at(1).1;
+        if mid.len() >= 1 {
+            return mid.split_at(mid.len() - 1).0;
+        }
+    }
+    if possible_values.len() > 0 && b.len() >= 3 {
+        let mut last_sep: usize = 0;
+        let mut found_sep = false;
+        for i in 0..(b.len() - 1) {
+            if b[i] == b':' && b[i + 1] == b':' {
+                last_sep = i + 2;
+                found_sep = true;
+            }
+        }
+        if found_sep && last_sep < b.len() {
+            let variant = b.split_at(last_sep).1;
+            for i in 0..possible_values.len() {
+                if bytes_eq_ignore_ascii_case(variant, possible_values[i].as_bytes()) {
+                    return possible_values[i].as_bytes();
+                }
+            }
+        }
+    }
+    b
+}
+
+#[inline(never)]
+fn write_spec_left<W: ByteSink>(s: &Spec, theme: &Theme, out: &mut W) {
+    match s.kind {
+        ArgKind::Pos {
+            value_name,
+            required,
+            variadic,
+            ..
+        } => {
+            out.write_str(theme.placeholder);
+            if required {
+                out.write_byte(b'<');
+                out.write_str(value_name);
+                if variadic {
+                    out.write_str("...");
+                }
+                out.write_byte(b'>');
+            } else {
+                out.write_byte(b'[');
+                out.write_str(value_name);
+                if variadic {
+                    out.write_str("...");
+                }
+                out.write_byte(b']');
+            }
+            out.write_str(theme.reset);
+        }
+        ArgKind::Flag { .. } => {
+            out.write_str(theme.flag);
+            if let Some(sh) = s.short {
+                out.write_byte(b'-');
+                out.write_str(sh);
+                if s.long.is_some() {
+                    out.write_str(", ");
+                }
+            }
+            if let Some(lg) = s.long {
+                out.write_str("--");
+                out.write_str(lg);
+            }
+            out.write_str(theme.reset);
+        }
+        ArgKind::Count => {
+            out.write_str(theme.flag);
+            if let Some(sh) = s.short {
+                out.write_byte(b'-');
+                out.write_str(sh);
+                if s.long.is_some() {
+                    out.write_str(", ");
+                }
+            }
+            if let Some(lg) = s.long {
+                out.write_str("--");
+                out.write_str(lg);
+            }
+            out.write_str("...");
+            out.write_str(theme.reset);
+        }
+        ArgKind::Toggle { neg, .. } => {
+            out.write_str(theme.flag);
+            if let Some(sh) = s.short {
+                out.write_byte(b'-');
+                out.write_str(sh);
+                out.write_str(", ");
+            }
+            if let Some(lg) = s.long {
+                out.write_str("--");
+                out.write_str(lg);
+                out.write_str(" / --");
+                out.write_str(neg);
+            } else {
+                out.write_str("--");
+                out.write_str(neg);
+            }
+            out.write_str(theme.reset);
+        }
+        ArgKind::Opt {
+            value_name,
+            multi,
+            default_missing,
+            require_equals,
+            ..
+        } => {
+            out.write_str(theme.flag);
+            if let Some(sh) = s.short {
+                out.write_byte(b'-');
+                out.write_str(sh);
+                if s.long.is_some() {
+                    out.write_str(", ");
+                }
+            }
+            if let Some(lg) = s.long {
+                out.write_str("--");
+                out.write_str(lg);
+            }
+            out.write_str(theme.reset);
+            out.write_str(theme.placeholder);
+            if default_missing.is_some() {
+                if require_equals {
+                    out.write_str("[=<");
+                    out.write_str(value_name);
+                    out.write_str(">]");
+                } else {
+                    out.write_str(" [<");
+                    out.write_str(value_name);
+                    out.write_str(">]");
+                }
+            } else if require_equals {
+                out.write_str("=<");
+                out.write_str(value_name);
+                out.write_byte(b'>');
+            } else {
+                out.write_str(" <");
+                out.write_str(value_name);
+                out.write_byte(b'>');
+            }
+            if multi {
+                out.write_str("...");
+            }
+            out.write_str(theme.reset);
+        }
+    }
+}
+
+fn measure_spec_left(s: &Spec) -> usize {
+    let mut m = MeasureSink::new();
+    write_spec_left(s, &Theme::PLAIN, &mut m);
+    m.cols()
+}
+
+#[inline(never)]
+fn write_meta_bytes<W: ByteSink>(
+    prefix: &str,
+    val: &[u8],
+    cur_col: &mut usize,
+    hang_col: usize,
+    has_prev: &mut bool,
+    cfg: &LayoutConfig,
+    out: &mut W,
+) {
+    let mut m = MeasureSink::new();
+    m.write_str(prefix);
+    m.write_bytes(val);
+    m.write_byte(b']');
+    let tok_w = m.cols();
+    if *has_prev {
+        if (*cur_col).saturating_add(1).saturating_add(tok_w) > cfg.width && *cur_col > hang_col {
+            out.write_byte(b'\n');
+            write_spaces(hang_col, out);
+            *cur_col = hang_col;
+        } else {
+            out.write_byte(b' ');
+            *cur_col = (*cur_col).saturating_add(1);
+        }
+    }
+    out.write_str(cfg.theme.meta);
+    out.write_str(prefix);
+    out.write_bytes(val);
+    out.write_byte(b']');
+    out.write_str(cfg.theme.reset);
+    *cur_col = (*cur_col).saturating_add(tok_w);
+    *has_prev = true;
+}
+
+#[inline(never)]
+fn write_meta_list<W: ByteSink>(
+    prefix: &str,
+    items: &[&str],
+    cur_col: &mut usize,
+    hang_col: usize,
+    has_prev: &mut bool,
+    cfg: &LayoutConfig,
+    out: &mut W,
+) {
+    if items.len() == 0 {
+        return;
+    }
+    let mut m = MeasureSink::new();
+    m.write_str(prefix);
+    for i in 0..items.len() {
+        if i > 0 {
+            m.write_str(", ");
+        }
+        m.write_str(items[i]);
+    }
+    m.write_byte(b']');
+    let tok_w = m.cols();
+    if *has_prev {
+        if (*cur_col).saturating_add(1).saturating_add(tok_w) > cfg.width && *cur_col > hang_col {
+            out.write_byte(b'\n');
+            write_spaces(hang_col, out);
+            *cur_col = hang_col;
+        } else {
+            out.write_byte(b' ');
+            *cur_col = (*cur_col).saturating_add(1);
+        }
+    }
+    out.write_str(cfg.theme.meta);
+    out.write_str(prefix);
+    let mut col = (*cur_col).saturating_add(visible_width(prefix));
+    for i in 0..items.len() {
+        let item_w = visible_width(items[i]);
+        let extra: usize = if i + 1 < items.len() { 2 } else { 1 };
+        if i > 0 {
+            if col
+                .saturating_add(1)
+                .saturating_add(item_w)
+                .saturating_add(extra)
+                > cfg.width
+                && col > hang_col
+            {
+                out.write_str(cfg.theme.reset);
+                out.write_byte(b'\n');
+                write_spaces(hang_col, out);
+                out.write_str(cfg.theme.meta);
+                col = hang_col;
+            } else {
+                out.write_byte(b' ');
+                col = col.saturating_add(1);
+            }
+        }
+        out.write_str(items[i]);
+        col = col.saturating_add(item_w);
+        if i + 1 < items.len() {
+            out.write_byte(b',');
+            col = col.saturating_add(1);
+        }
+    }
+    out.write_byte(b']');
+    out.write_str(cfg.theme.reset);
+    *cur_col = col.saturating_add(1);
+    *has_prev = true;
+}
+
+fn write_meta_suffix<W: ByteSink>(
+    s: &Spec,
+    short_mode: bool,
+    cur_col: usize,
+    hang_col: usize,
+    cfg: &LayoutConfig,
+    out: &mut W,
+) {
+    let mut col = cur_col;
+    let mut has_prev = s.help.len() > 0;
+    match s.kind {
+        ArgKind::Flag { env } => {
+            if let Some(var) = env {
+                write_meta_bytes(
+                    "[env: ",
+                    var.as_bytes(),
+                    &mut col,
+                    hang_col,
+                    &mut has_prev,
+                    cfg,
+                    out,
+                );
+            }
+        }
+        ArgKind::Toggle {
+            default_on,
+            env,
+            ..
+        } => {
+            let def_b: &[u8] = if default_on { b"true" } else { b"false" };
+            write_meta_bytes(
+                "[default: ",
+                def_b,
+                &mut col,
+                hang_col,
+                &mut has_prev,
+                cfg,
+                out,
+            );
+            if let Some(var) = env {
+                write_meta_bytes(
+                    "[env: ",
+                    var.as_bytes(),
+                    &mut col,
+                    hang_col,
+                    &mut has_prev,
+                    cfg,
+                    out,
+                );
+            }
+        }
+        ArgKind::Opt {
+            default_text,
+            env,
+            possible_values,
+            ..
+        } => {
+            if let Some(def) = default_text {
+                let clean = clean_default_display(def, possible_values);
+                write_meta_bytes(
+                    "[default: ",
+                    clean,
+                    &mut col,
+                    hang_col,
+                    &mut has_prev,
+                    cfg,
+                    out,
+                );
+            }
+            if let Some(var) = env {
+                write_meta_bytes(
+                    "[env: ",
+                    var.as_bytes(),
+                    &mut col,
+                    hang_col,
+                    &mut has_prev,
+                    cfg,
+                    out,
+                );
+            }
+            if !short_mode {
+                write_meta_list(
+                    "[possible values: ",
+                    possible_values,
+                    &mut col,
+                    hang_col,
+                    &mut has_prev,
+                    cfg,
+                    out,
+                );
+            }
+        }
+        ArgKind::Pos {
+            env,
+            possible_values,
+            ..
+        } => {
+            if let Some(var) = env {
+                write_meta_bytes(
+                    "[env: ",
+                    var.as_bytes(),
+                    &mut col,
+                    hang_col,
+                    &mut has_prev,
+                    cfg,
+                    out,
+                );
+            }
+            if !short_mode {
+                write_meta_list(
+                    "[possible values: ",
+                    possible_values,
+                    &mut col,
+                    hang_col,
+                    &mut has_prev,
+                    cfg,
+                    out,
+                );
+            }
+        }
+        _ => {}
+    }
+    if !short_mode {
+        write_meta_list(
+            "[aliases: ",
+            s.aliases,
+            &mut col,
+            hang_col,
+            &mut has_prev,
+            cfg,
+            out,
+        );
+    }
+}
+
+fn has_spec_meta(s: &Spec, short_mode: bool) -> bool {
+    if !short_mode && s.aliases.len() > 0 {
+        return true;
+    }
+    match s.kind {
+        ArgKind::Flag { env } => env.is_some(),
+        ArgKind::Toggle { .. } => true,
+        ArgKind::Opt {
+            default_text,
+            env,
+            possible_values,
+            ..
+        } => default_text.is_some() || env.is_some() || (!short_mode && possible_values.len() > 0),
+        ArgKind::Pos {
+            env,
+            possible_values,
+            ..
+        } => env.is_some() || (!short_mode && possible_values.len() > 0),
+        _ => false,
+    }
+}
+
+#[inline(never)]
+fn write_spec_row<W: ByteSink>(
+    s: &Spec,
+    short_mode: bool,
+    col_width: usize,
+    cfg: &LayoutConfig,
+    out: &mut W,
+) {
+    if s.hidden {
+        return;
+    }
+    let left_w = measure_spec_left(s);
+    write_spaces(cfg.indent, out);
+    write_spec_left(s, &cfg.theme, out);
+    let has_right = s.help.len() > 0 || has_spec_meta(s, short_mode);
+    if !has_right {
+        out.write_byte(b'\n');
+        return;
+    }
+
+    if !cfg.is_two_col() {
+        out.write_byte(b'\n');
+        let stacked_ind = cfg.indent.saturating_add(4);
+        let end_col = if s.help.len() > 0 {
+            write_wrapped(
+                s.help,
+                WrapConfig::new(cfg.width, stacked_ind, stacked_ind),
+                out,
+            )
+        } else {
+            write_spaces(stacked_ind, out);
+            stacked_ind
+        };
+        write_meta_suffix(s, short_mode, end_col, stacked_ind, cfg, out);
+        out.write_byte(b'\n');
+        return;
+    }
+
+    let right_col = cfg.indent.saturating_add(col_width);
+    if left_w.saturating_add(cfg.gutter) <= col_width {
+        let pad = col_width - left_w;
+        write_spaces(pad, out);
+        let end_col = if s.help.len() > 0 {
+            write_wrapped_from_col(
+                s.help,
+                WrapConfig::new(cfg.width, right_col, right_col),
+                right_col,
+                true,
+                out,
+            )
+        } else {
+            right_col
+        };
+        write_meta_suffix(s, short_mode, end_col, right_col, cfg, out);
+        out.write_byte(b'\n');
+    } else {
+        out.write_byte(b'\n');
+        let end_col = if s.help.len() > 0 {
+            write_wrapped(
+                s.help,
+                WrapConfig::new(cfg.width, right_col, right_col),
+                out,
+            )
+        } else {
+            write_spaces(right_col, out);
+            right_col
+        };
+        write_meta_suffix(s, short_mode, end_col, right_col, cfg, out);
+        out.write_byte(b'\n');
+    }
+}
+
+#[inline(never)]
+fn write_builtin_row<W: ByteSink>(
+    short_label: &str,
+    desc: &str,
+    col_width: usize,
+    cfg: &LayoutConfig,
+    out: &mut W,
+) {
+    let mut m = MeasureSink::new();
+    m.write_str(short_label);
+    let left_w = m.cols();
+    write_spaces(cfg.indent, out);
+    out.write_str(cfg.theme.flag);
+    out.write_str(short_label);
+    out.write_str(cfg.theme.reset);
+    write_row_with_meta(left_w, desc, col_width, cfg, out);
+}
+
+fn heading_seen_before(specs: &[Spec], idx: usize, target: &str) -> bool {
+    for i in 0..idx {
+        if i < specs.len() && !specs[i].hidden {
+            if let Some(h) = specs[i].heading {
+                if bytes_eq(h.as_bytes(), target.as_bytes()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn write_styled_help<W: ByteSink>(spec: &'static AppSpec, cfg: &LayoutConfig, out: &mut W) {
+    write_styled_help_full(spec, false, None, &[], cfg, out);
+}
+
+pub fn write_styled_help_mode<W: ByteSink>(
+    spec: &'static AppSpec,
+    short_mode: bool,
+    cfg: &LayoutConfig,
+    out: &mut W,
+) {
+    write_styled_help_full(spec, short_mode, None, &[], cfg, out);
+}
+
+pub fn write_styled_help_with_extra<W: ByteSink>(
+    spec: &'static AppSpec,
+    extra_heading: Option<&str>,
+    extra_cmds: &[(&str, &str)],
+    cfg: &LayoutConfig,
+    out: &mut W,
+) {
+    write_styled_help_full(spec, false, extra_heading, extra_cmds, cfg, out);
+}
+
+pub fn write_styled_help_full<W: ByteSink>(
+    spec: &'static AppSpec,
+    short_mode: bool,
+    extra_heading: Option<&str>,
+    extra_cmds: &[(&str, &str)],
+    cfg: &LayoutConfig,
+    out: &mut W,
+) {
+    let about_text = if short_mode {
+        spec.about
+    } else {
+        match spec.long_about {
+            Some(long) => long,
+            None => spec.about,
+        }
+    };
+    if about_text.len() > 0 {
+        write_wrapped(about_text, WrapConfig::new(cfg.width, 0, 0), out);
+        out.write_str("\n\n");
+    }
+
+    write_heading("USAGE:", &cfg.theme, out);
+    write_spaces(cfg.indent, out);
+    out.write_str(cfg.theme.flag);
+    write_chain(spec, out);
+    out.write_str(cfg.theme.reset);
+    if has_visible_options_in_chain(spec) {
+        out.write_str(" ");
+        out.write_str(cfg.theme.placeholder);
+        out.write_str("[OPTIONS]");
+        out.write_str(cfg.theme.reset);
+    }
+    for i in 0..spec.args.len() {
+        if spec.args[i].hidden {
+            continue;
+        }
+        match spec.args[i].kind {
+            ArgKind::Pos { last, .. } => {
+                if !last {
+                    out.write_byte(b' ');
+                    write_spec_left(&spec.args[i], &cfg.theme, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for i in 0..spec.args.len() {
+        if spec.args[i].hidden {
+            continue;
+        }
+        match spec.args[i].kind {
+            ArgKind::Pos {
+                value_name,
+                required,
+                variadic,
+                last,
+                ..
+            } => {
+                if last {
+                    out.write_str(" ");
+                    out.write_str(cfg.theme.placeholder);
+                    if required {
+                        out.write_str("-- <");
+                        out.write_str(value_name);
+                        if variadic {
+                            out.write_str("...");
+                        }
+                        out.write_byte(b'>');
+                    } else {
+                        out.write_str("[-- <");
+                        out.write_str(value_name);
+                        if variadic {
+                            out.write_str("...");
+                        }
+                        out.write_str(">]");
+                    }
+                    out.write_str(cfg.theme.reset);
+                }
+            }
+            _ => {}
+        }
+    }
+    if has_visible_commands(spec) || extra_cmds.len() > 0 {
+        out.write_str(" ");
+        out.write_str(cfg.theme.placeholder);
+        if spec.subcommand_required {
+            out.write_str("<COMMAND>");
+        } else {
+            out.write_str("[COMMAND]");
+        }
+        out.write_str(cfg.theme.reset);
+    }
+    out.write_byte(b'\n');
+
+    if has_unheaded_positionals(spec.args) {
+        out.write_byte(b'\n');
+        write_heading("ARGS:", &cfg.theme, out);
+        let mut meas = ColumnMeasure::new(cfg);
+        for i in 0..spec.args.len() {
+            if !spec.args[i].hidden && spec.args[i].heading.is_none() {
+                match spec.args[i].kind {
+                    ArgKind::Pos { .. } => meas.observe_width(measure_spec_left(&spec.args[i])),
+                    _ => {}
+                }
+            }
+        }
+        let col_w = meas.finish();
+        for i in 0..spec.args.len() {
+            if !spec.args[i].hidden && spec.args[i].heading.is_none() {
+                match spec.args[i].kind {
+                    ArgKind::Pos { .. } => write_spec_row(
+                        &spec.args[i],
+                        short_mode,
+                        col_w,
+                        cfg,
+                        out,
+                    ),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    out.write_byte(b'\n');
+    write_heading("OPTIONS:", &cfg.theme, out);
+    let help_label = if has_short_in_chain(spec, b'h') {
+        "--help"
+    } else {
+        "-h, --help"
+    };
+    let ver_label = if has_short_in_chain(spec, b'V') {
+        "--version"
+    } else {
+        "-V, --version"
+    };
+    let mut opt_meas = ColumnMeasure::new(cfg);
+    for i in 0..spec.args.len() {
+        if !spec.args[i].hidden && spec.args[i].heading.is_none() {
+            match spec.args[i].kind {
+                ArgKind::Pos { .. } => {}
+                _ => opt_meas.observe_width(measure_spec_left(&spec.args[i])),
+            }
+        }
+    }
+    for i in 0..spec.globals.len() {
+        if !spec.globals[i].hidden && spec.globals[i].heading.is_none() {
+            opt_meas.observe_width(measure_spec_left(&spec.globals[i]));
+        }
+    }
+    opt_meas.observe(help_label);
+    if spec.version.is_some() {
+        opt_meas.observe(ver_label);
+    }
+    let opt_col_w = opt_meas.finish();
+    for i in 0..spec.args.len() {
+        if !spec.args[i].hidden && spec.args[i].heading.is_none() {
+            match spec.args[i].kind {
+                ArgKind::Pos { .. } => {}
+                _ => write_spec_row(&spec.args[i], short_mode, opt_col_w, cfg, out),
+            }
+        }
+    }
+    for i in 0..spec.globals.len() {
+        if !spec.globals[i].hidden && spec.globals[i].heading.is_none() {
+            write_spec_row(&spec.globals[i], short_mode, opt_col_w, cfg, out);
+        }
+    }
+    write_builtin_row(help_label, "Print help", opt_col_w, cfg, out);
+    if spec.version.is_some() {
+        write_builtin_row(ver_label, "Print version", opt_col_w, cfg, out);
+    }
+
+    for i in 0..spec.args.len() {
+        if !spec.args[i].hidden {
+            if let Some(h) = spec.args[i].heading {
+                if !heading_seen_before(spec.args, i, h) {
+                    out.write_byte(b'\n');
+                    write_heading(h, &cfg.theme, out);
+                    let mut h_meas = ColumnMeasure::new(cfg);
+                    for j in 0..spec.args.len() {
+                        if !spec.args[j].hidden {
+                            if let Some(hj) = spec.args[j].heading {
+                                if bytes_eq(hj.as_bytes(), h.as_bytes()) {
+                                    h_meas.observe_width(measure_spec_left(&spec.args[j]));
+                                }
+                            }
+                        }
+                    }
+                    for j in 0..spec.globals.len() {
+                        if !spec.globals[j].hidden {
+                            if let Some(hj) = spec.globals[j].heading {
+                                if bytes_eq(hj.as_bytes(), h.as_bytes()) {
+                                    h_meas.observe_width(measure_spec_left(&spec.globals[j]));
+                                }
+                            }
+                        }
+                    }
+                    let h_col_w = h_meas.finish();
+                    for j in 0..spec.args.len() {
+                        if !spec.args[j].hidden {
+                            if let Some(hj) = spec.args[j].heading {
+                                if bytes_eq(hj.as_bytes(), h.as_bytes()) {
+                                    write_spec_row(&spec.args[j], short_mode, h_col_w, cfg, out);
+                                }
+                            }
+                        }
+                    }
+                    for j in 0..spec.globals.len() {
+                        if !spec.globals[j].hidden {
+                            if let Some(hj) = spec.globals[j].heading {
+                                if bytes_eq(hj.as_bytes(), h.as_bytes()) {
+                                    write_spec_row(&spec.globals[j], short_mode, h_col_w, cfg, out);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for i in 0..spec.globals.len() {
+        if !spec.globals[i].hidden {
+            if let Some(h) = spec.globals[i].heading {
+                if !heading_seen_before(spec.args, spec.args.len(), h)
+                    && !heading_seen_before(spec.globals, i, h)
+                {
+                    out.write_byte(b'\n');
+                    write_heading(h, &cfg.theme, out);
+                    let mut h_meas = ColumnMeasure::new(cfg);
+                    for j in 0..spec.globals.len() {
+                        if !spec.globals[j].hidden {
+                            if let Some(hj) = spec.globals[j].heading {
+                                if bytes_eq(hj.as_bytes(), h.as_bytes()) {
+                                    h_meas.observe_width(measure_spec_left(&spec.globals[j]));
+                                }
+                            }
+                        }
+                    }
+                    let h_col_w = h_meas.finish();
+                    for j in 0..spec.globals.len() {
+                        if !spec.globals[j].hidden {
+                            if let Some(hj) = spec.globals[j].heading {
+                                if bytes_eq(hj.as_bytes(), h.as_bytes()) {
+                                    write_spec_row(&spec.globals[j], short_mode, h_col_w, cfg, out);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut has_inherited = false;
+    let mut glob_meas = ColumnMeasure::new(cfg);
+    let mut anc = spec.parent;
+    for depth in 0..16 {
+        let Some(node) = anc else {
+            break;
+        };
+        for i in 0..node.globals.len() {
+            if !node.globals[i].hidden && !is_global_shadowed_at(spec, depth, &node.globals[i]) {
+                has_inherited = true;
+                glob_meas.observe_width(measure_spec_left(&node.globals[i]));
+            }
+        }
+        anc = node.parent;
+    }
+    if has_inherited {
+        out.write_byte(b'\n');
+        write_heading("GLOBAL OPTIONS:", &cfg.theme, out);
+        let glob_col_w = glob_meas.finish();
+        let mut cur = spec.parent;
+        for depth in 0..16 {
+            let Some(node) = cur else {
+                break;
+            };
+            for i in 0..node.globals.len() {
+                if !node.globals[i].hidden
+                    && !is_global_shadowed_at(spec, depth, &node.globals[i])
+                {
+                    write_spec_row(&node.globals[i], short_mode, glob_col_w, cfg, out);
+                }
+            }
+            cur = node.parent;
+        }
+    }
+
+    if has_visible_commands(spec) {
+        out.write_byte(b'\n');
+        write_heading("COMMANDS:", &cfg.theme, out);
+        let mut cmd_meas = ColumnMeasure::new(cfg);
+        for i in 0..spec.commands.len() {
+            if !spec.commands[i].hidden {
+                cmd_meas.observe(spec.commands[i].name);
+            }
+        }
+        if extra_heading.is_none() {
+            for i in 0..extra_cmds.len() {
+                cmd_meas.observe(extra_cmds[i].0);
+            }
+        }
+        let cmd_col_w = cmd_meas.finish();
+        for i in 0..spec.commands.len() {
+            if spec.commands[i].hidden {
+                continue;
+            }
+            let name = spec.commands[i].name;
+            let mut m = MeasureSink::new();
+            m.write_str(name);
+            write_spaces(cfg.indent, out);
+            out.write_str(cfg.theme.flag);
+            out.write_str(name);
+            out.write_str(cfg.theme.reset);
+            let has_aliases = !short_mode && spec.commands[i].aliases.len() > 0;
+            if !has_aliases {
+                write_row_with_meta(m.cols(), spec.commands[i].help, cmd_col_w, cfg, out);
+            } else {
+                let left_w = m.cols();
+                if !cfg.is_two_col() {
+                    out.write_byte(b'\n');
+                    let stacked_ind = cfg.indent.saturating_add(4);
+                    let mut col = if spec.commands[i].help.len() > 0 {
+                        write_wrapped(
+                            spec.commands[i].help,
+                            WrapConfig::new(cfg.width, stacked_ind, stacked_ind),
+                            out,
+                        )
+                    } else {
+                        write_spaces(stacked_ind, out);
+                        stacked_ind
+                    };
+                    let mut has_prev = spec.commands[i].help.len() > 0;
+                    write_meta_list(
+                        "[aliases: ",
+                        spec.commands[i].aliases,
+                        &mut col,
+                        stacked_ind,
+                        &mut has_prev,
+                        cfg,
+                        out,
+                    );
+                    out.write_byte(b'\n');
+                } else {
+                    let right_col = cfg.indent.saturating_add(cmd_col_w);
+                    let mut col = if left_w.saturating_add(cfg.gutter) <= cmd_col_w {
+                        write_spaces(cmd_col_w - left_w, out);
+                        if spec.commands[i].help.len() > 0 {
+                            write_wrapped_from_col(
+                                spec.commands[i].help,
+                                WrapConfig::new(cfg.width, right_col, right_col),
+                                right_col,
+                                true,
+                                out,
+                            )
+                        } else {
+                            right_col
+                        }
+                    } else {
+                        out.write_byte(b'\n');
+                        if spec.commands[i].help.len() > 0 {
+                            write_wrapped(
+                                spec.commands[i].help,
+                                WrapConfig::new(cfg.width, right_col, right_col),
+                                out,
+                            )
+                        } else {
+                            write_spaces(right_col, out);
+                            right_col
+                        }
+                    };
+                    let mut has_prev = spec.commands[i].help.len() > 0;
+                    write_meta_list(
+                        "[aliases: ",
+                        spec.commands[i].aliases,
+                        &mut col,
+                        right_col,
+                        &mut has_prev,
+                        cfg,
+                        out,
+                    );
+                    out.write_byte(b'\n');
+                }
+            }
+        }
+        if extra_heading.is_none() {
+            for i in 0..extra_cmds.len() {
+                let (name, help) = extra_cmds[i];
+                let mut m = MeasureSink::new();
+                m.write_str(name);
+                write_spaces(cfg.indent, out);
+                out.write_str(cfg.theme.flag);
+                out.write_str(name);
+                out.write_str(cfg.theme.reset);
+                write_row_with_meta(m.cols(), help, cmd_col_w, cfg, out);
+            }
+        }
+    }
+
+    if extra_cmds.len() > 0 && (extra_heading.is_some() || !has_visible_commands(spec)) {
+        out.write_byte(b'\n');
+        let heading = match extra_heading {
+            Some(h) => h,
+            None => "COMMANDS:",
+        };
+        write_heading(heading, &cfg.theme, out);
+        let mut ext_meas = ColumnMeasure::new(cfg);
+        for i in 0..extra_cmds.len() {
+            ext_meas.observe(extra_cmds[i].0);
+        }
+        let ext_col_w = ext_meas.finish();
+        for i in 0..extra_cmds.len() {
+            let (name, help) = extra_cmds[i];
+            let mut m = MeasureSink::new();
+            m.write_str(name);
+            write_spaces(cfg.indent, out);
+            out.write_str(cfg.theme.flag);
+            out.write_str(name);
+            out.write_str(cfg.theme.reset);
+            write_row_with_meta(m.cols(), help, ext_col_w, cfg, out);
+        }
+    }
+
+    if !short_mode {
+        if let Some(after) = spec.after_help {
+            if after.len() > 0 {
+                out.write_byte(b'\n');
+                write_wrapped(after, WrapConfig::new(cfg.width, 0, 0), out);
+                out.write_byte(b'\n');
+            }
+        }
+    }
+}
+
+pub fn write_styled_error<W: ByteSink>(
+    err: &Error<'_>,
+    hint: Option<&str>,
+    cfg: &LayoutConfig,
+    out: &mut W,
+) {
+    out.write_str(cfg.theme.error);
+    out.write_str("error:");
+    out.write_str(cfg.theme.reset);
+    out.write_byte(b' ');
+    match err.kind {
+        ErrorKind::UnknownFlag => {
+            out.write_str("unknown flag: ");
+            out.write_str(cfg.theme.flag);
+            if let Some(ch) = err.short {
+                out.write_byte(b'-');
+                out.write_byte(ch);
+            } else {
+                out.write_str("--");
+                out.write_bytes(err.target);
+            }
+            out.write_str(cfg.theme.reset);
+        }
+        ErrorKind::UnknownCommand => {
+            out.write_str("unknown command: ");
+            out.write_str(cfg.theme.flag);
+            out.write_bytes(err.target);
+            out.write_str(cfg.theme.reset);
+        }
+        ErrorKind::MissingValue => {
+            out.write_str("missing value for: ");
+            out.write_str(cfg.theme.flag);
+            out.write_bytes(err.target);
+            out.write_str(cfg.theme.reset);
+        }
+        ErrorKind::UnexpectedValue => {
+            out.write_str("unexpected value: ");
+            out.write_bytes(err.target);
+        }
+        ErrorKind::MissingRequired => {
+            out.write_str("missing required argument: ");
+            out.write_str(cfg.theme.placeholder);
+            out.write_bytes(err.target);
+            out.write_str(cfg.theme.reset);
+        }
+        ErrorKind::InvalidValue => {
+            out.write_str("invalid value for ");
+            out.write_str(cfg.theme.flag);
+            out.write_bytes(err.target);
+            out.write_str(cfg.theme.reset);
+            if err.detail.len() > 0 {
+                out.write_str(": ");
+                out.write_str(err.detail);
+            }
+        }
+        ErrorKind::UnexpectedPositional => {
+            out.write_str("unexpected argument: ");
+            out.write_bytes(err.target);
+        }
+        ErrorKind::MissingCommand => {
+            out.write_str("missing subcommand");
+        }
+        ErrorKind::Conflict => {
+            out.write_str("conflicting arguments: ");
+            out.write_str(err.detail);
+        }
+        ErrorKind::Needs => {
+            out.write_str("missing required dependency: ");
+            out.write_str(err.detail);
+        }
+        ErrorKind::OneOf => {
+            out.write_str("expected exactly one of: ");
+            out.write_str(err.detail);
+        }
+        ErrorKind::AnyOf => {
+            out.write_str("expected at least one of: ");
+            out.write_str(err.detail);
+        }
+        ErrorKind::DuplicateArg => {
+            out.write_str("the argument '");
+            out.write_str(cfg.theme.flag);
+            out.write_bytes(err.target);
+            out.write_str(cfg.theme.reset);
+            out.write_str("' cannot be used multiple times");
+        }
+        ErrorKind::RequiresEquals => {
+            out.write_str("equal sign is needed when assigning values to '");
+            out.write_str(cfg.theme.flag);
+            out.write_bytes(err.target);
+            out.write_str(cfg.theme.reset);
+            out.write_byte(b'\'');
+        }
+        ErrorKind::TooFewValues => {
+            out.write_str("not enough values for '");
+            out.write_str(cfg.theme.flag);
+            out.write_bytes(err.target);
+            out.write_str(cfg.theme.reset);
+            out.write_byte(b'\'');
+            if err.detail.len() > 0 {
+                out.write_str(": ");
+                out.write_str(err.detail);
+            }
+        }
+        ErrorKind::TooManyValues => {
+            out.write_str("too many values for '");
+            out.write_str(cfg.theme.flag);
+            out.write_bytes(err.target);
+            out.write_str(cfg.theme.reset);
+            out.write_byte(b'\'');
+            if err.detail.len() > 0 {
+                out.write_str(": ");
+                out.write_str(err.detail);
+            }
+        }
+    }
+    if let Some(suggestion) = hint {
+        out.write_str("\n  ");
+        out.write_str(cfg.theme.tip);
+        out.write_str("tip:");
+        out.write_str(cfg.theme.reset);
+        out.write_str(" did you mean '");
+        out.write_str(cfg.theme.flag);
+        out.write_str(suggestion);
+        out.write_str(cfg.theme.reset);
+        out.write_str("'?");
+    }
+    if err.spec.name.len() > 0 {
+        out.write_str("\n\n");
+        out.write_str(cfg.theme.header);
+        out.write_str("Usage:");
+        out.write_str(cfg.theme.reset);
+        out.write_byte(b' ');
+        write_usage_line(err.spec, out);
+    }
+    out.write_str("\n\nFor more information, try '");
+    out.write_str(cfg.theme.flag);
+    out.write_str("--help");
+    out.write_str(cfg.theme.reset);
+    out.write_str("'.\n");
+}

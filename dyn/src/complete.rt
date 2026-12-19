@@ -1,0 +1,1111 @@
+use clasp_complete::{
+    Shell, write_fish_escaped, write_shell_ident, write_zsh_escaped, write_zsh_spec,
+};
+use clasp_core::{AncestorSpec, AppSpec, ArgKind, ByteSink, Spec, bytes_eq};
+use crate::command::{CommandSummary, DynCommand};
+use crate::schema::{DynArg, DynArgKind};
+
+fn summary_aliases_for<'a>(summaries: &'a [CommandSummary], name: &str) -> &'a [String] {
+    for i in 0..summaries.len() {
+        if bytes_eq(summaries[i].name.as_bytes(), name.as_bytes()) {
+            return summaries[i].aliases.as_slice();
+        }
+    }
+    &[]
+}
+
+#[inline(never)]
+fn write_bash_dyn_value_flags_tree<W: ByteSink>(
+    cmd: &DynCommand,
+    first: &mut bool,
+    depth: usize,
+    out: &mut W,
+) {
+    if depth >= 8 {
+        return;
+    }
+    for i in 0..cmd.args.len() {
+        let a = &cmd.args[i];
+        match &a.kind {
+            DynArgKind::Opt {
+                require_equals,
+                default_missing_value,
+                min_values,
+                ..
+            } => {
+                if *require_equals || default_missing_value.is_some() || *min_values == 0 {
+                    continue;
+                }
+                if let Some(sh) = a.short {
+                    if !*first {
+                        out.write_byte(b'|');
+                    }
+                    *first = false;
+                    out.write_byte(b'-');
+                    out.write_byte(sh);
+                }
+                for j in 0..a.short_aliases.len() {
+                    if !*first {
+                        out.write_byte(b'|');
+                    }
+                    *first = false;
+                    out.write_byte(b'-');
+                    out.write_byte(a.short_aliases[j]);
+                }
+                if let Some(lg) = &a.long {
+                    if !*first {
+                        out.write_byte(b'|');
+                    }
+                    *first = false;
+                    out.write_str("--");
+                    out.write_str(lg.as_str());
+                }
+                for j in 0..a.aliases.len() {
+                    if !*first {
+                        out.write_byte(b'|');
+                    }
+                    *first = false;
+                    out.write_str("--");
+                    out.write_str(a.aliases[j].as_str());
+                }
+            }
+            _ => {}
+        }
+    }
+    for i in 0..cmd.subcommands.len() {
+        write_bash_dyn_value_flags_tree(&cmd.subcommands[i], first, depth + 1, out);
+    }
+    for i in 0..cmd.loaders.len() {
+        let items = cmd.loaders[i].list_commands();
+        for j in 0..items.len() {
+            if !items[j].hidden {
+                if let Some(loaded) = cmd.loaders[i].load_command(items[j].name.as_str()) {
+                    write_bash_dyn_value_flags_tree(&loaded, first, depth + 1, out);
+                }
+            }
+        }
+    }
+}
+
+fn write_bash_static_value_flags<W: ByteSink>(specs: &[Spec], first: &mut bool, out: &mut W) {
+    for i in 0..specs.len() {
+        let s = &specs[i];
+        match s.kind {
+            ArgKind::Opt {
+                require_equals,
+                default_missing,
+                ..
+            } => {
+                if require_equals || default_missing.is_some() {
+                    continue;
+                }
+                if let Some(sh) = s.short {
+                    if !*first {
+                        out.write_byte(b'|');
+                    }
+                    *first = false;
+                    out.write_byte(b'-');
+                    out.write_str(sh);
+                }
+                if let Some(lg) = s.long {
+                    if !*first {
+                        out.write_byte(b'|');
+                    }
+                    *first = false;
+                    out.write_str("--");
+                    out.write_str(lg);
+                }
+                let aliases = s.aliases;
+                for j in 0..aliases.len() {
+                    if !*first {
+                        out.write_byte(b'|');
+                    }
+                    *first = false;
+                    out.write_str("--");
+                    out.write_str(aliases[j]);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn write_bash_static_value_flags_tree<W: ByteSink>(
+    root: &'static AppSpec,
+    first: &mut bool,
+    out: &mut W,
+) {
+    let mut stack: [Option<&'static AppSpec>; 32] = [None; 32];
+    let mut top: usize = 1;
+    stack[0] = Some(root);
+    for _ in 0..64 {
+        if top == 0 {
+            break;
+        }
+        top -= 1;
+        if top >= 32 {
+            break;
+        }
+        let Some(node) = stack[top] else {
+            continue;
+        };
+        write_bash_static_value_flags(node.args, first, out);
+        write_bash_static_value_flags(node.globals, first, out);
+        for k in 0..node.commands.len() {
+            if top < 32 {
+                stack[top] = Some(node.commands[k].spec);
+                top += 1;
+            }
+        }
+    }
+}
+
+fn has_dyn_value_flags_tree(cmd: &DynCommand, depth: usize) -> bool {
+    if depth >= 8 {
+        return false;
+    }
+    for i in 0..cmd.args.len() {
+        match &cmd.args[i].kind {
+            DynArgKind::Opt {
+                require_equals,
+                default_missing_value,
+                min_values,
+                ..
+            } => {
+                if !*require_equals && default_missing_value.is_none() && *min_values > 0 {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    for i in 0..cmd.subcommands.len() {
+        if has_dyn_value_flags_tree(&cmd.subcommands[i], depth + 1) {
+            return true;
+        }
+    }
+    for i in 0..cmd.loaders.len() {
+        let items = cmd.loaders[i].list_commands();
+        for j in 0..items.len() {
+            if !items[j].hidden {
+                if let Some(loaded) = cmd.loaders[i].load_command(items[j].name.as_str()) {
+                    if has_dyn_value_flags_tree(&loaded, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_static_value_flags_tree(root: &'static AppSpec) -> bool {
+    let mut stack: [Option<&'static AppSpec>; 32] = [None; 32];
+    let mut top: usize = 1;
+    stack[0] = Some(root);
+    for _ in 0..64 {
+        if top == 0 {
+            break;
+        }
+        top -= 1;
+        if top >= 32 {
+            break;
+        }
+        let Some(node) = stack[top] else {
+            continue;
+        };
+        for k in 0..node.args.len() {
+            match node.args[k].kind {
+                ArgKind::Opt {
+                    require_equals,
+                    default_missing,
+                    ..
+                } => {
+                    if !require_equals && default_missing.is_none() {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for k in 0..node.globals.len() {
+            match node.globals[k].kind {
+                ArgKind::Opt {
+                    require_equals,
+                    default_missing,
+                    ..
+                } => {
+                    if !require_equals && default_missing.is_none() {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for k in 0..node.commands.len() {
+            if top < 32 {
+                stack[top] = Some(node.commands[k].spec);
+                top += 1;
+            }
+        }
+    }
+    false
+}
+
+fn write_bash_dyn_flags<W: ByteSink>(args: &[DynArg], globals_only: bool, out: &mut W) {
+    for i in 0..args.len() {
+        let a = &args[i];
+        if a.hidden || (globals_only && !a.global) {
+            continue;
+        }
+        match &a.kind {
+            DynArgKind::Pos { .. } => {}
+            DynArgKind::Toggle { neg, .. } => {
+                if let Some(sh) = a.short {
+                    out.write_str(" -");
+                    out.write_byte(sh);
+                }
+                if let Some(lg) = &a.long {
+                    out.write_str(" --");
+                    out.write_str(lg.as_str());
+                }
+                out.write_str(" --");
+                out.write_str(neg.as_str());
+                for j in 0..a.aliases.len() {
+                    out.write_str(" --");
+                    out.write_str(a.aliases[j].as_str());
+                }
+            }
+            _ => {
+                if let Some(sh) = a.short {
+                    out.write_str(" -");
+                    out.write_byte(sh);
+                }
+                if let Some(lg) = &a.long {
+                    out.write_str(" --");
+                    out.write_str(lg.as_str());
+                }
+                for j in 0..a.aliases.len() {
+                    out.write_str(" --");
+                    out.write_str(a.aliases[j].as_str());
+                }
+            }
+        }
+    }
+}
+
+fn write_bash_static_flags<W: ByteSink>(specs: &[Spec], out: &mut W) {
+    for i in 0..specs.len() {
+        let s = &specs[i];
+        if s.hidden {
+            continue;
+        }
+        match s.kind {
+            ArgKind::Pos { .. } => {}
+            ArgKind::Toggle { neg, .. } => {
+                if let Some(sh) = s.short {
+                    out.write_str(" -");
+                    out.write_str(sh);
+                }
+                if let Some(lg) = s.long {
+                    out.write_str(" --");
+                    out.write_str(lg);
+                }
+                out.write_str(" --");
+                out.write_str(neg);
+                let aliases = s.aliases;
+                for j in 0..aliases.len() {
+                    out.write_str(" --");
+                    out.write_str(aliases[j]);
+                }
+            }
+            _ => {
+                if let Some(sh) = s.short {
+                    out.write_str(" -");
+                    out.write_str(sh);
+                }
+                if let Some(lg) = s.long {
+                    out.write_str(" --");
+                    out.write_str(lg);
+                }
+                let aliases = s.aliases;
+                for j in 0..aliases.len() {
+                    out.write_str(" --");
+                    out.write_str(aliases[j]);
+                }
+            }
+        }
+    }
+}
+
+fn write_static_parent_path<W: ByteSink>(spec: &'static AppSpec, sep: u8, out: &mut W) {
+    let mut parts: [Option<&'static str>; 16] = [None; 16];
+    let mut depth: usize = 0;
+    let mut cur: Option<&'static AncestorSpec> = spec.parent;
+    for _ in 0..16 {
+        let Some(node) = cur else {
+            break;
+        };
+        if depth < 16 {
+            parts[depth] = Some(node.name);
+            depth += 1;
+        }
+        cur = node.parent;
+    }
+    for i in 0..depth {
+        if depth > 0 && i < depth {
+            let idx = depth - 1 - i;
+            if idx < 16 {
+                if let Some(name) = parts[idx] {
+                    out.write_str(name);
+                    out.write_byte(sep);
+                }
+            }
+        }
+    }
+}
+
+fn write_bash_static_ancestors<W: ByteSink>(spec: &'static AppSpec, out: &mut W) {
+    let mut cur: Option<&'static AncestorSpec> = spec.parent;
+    for _ in 0..16 {
+        let Some(node) = cur else {
+            break;
+        };
+        write_bash_static_flags(node.globals, out);
+        cur = node.parent;
+    }
+}
+
+#[inline(never)]
+fn write_bash_dyn_node<W: ByteSink>(
+    parent_prefix: Option<&str>,
+    cmd: &DynCommand,
+    extra_aliases: &[String],
+    parent_globals: &[&[DynArg]],
+    static_globals: &[Spec],
+    depth: usize,
+    out: &mut W,
+) {
+    if depth >= 8 {
+        return;
+    }
+    let prefix = match parent_prefix {
+        Some(p) => {
+            let mut s = String::from(p);
+            s.push('_');
+            s.push_str(cmd.name.as_str());
+            s
+        }
+        None => cmd.name.clone(),
+    };
+    out.write_str("    ");
+    out.write_str(prefix.as_str());
+    if let Some(p) = parent_prefix {
+        for a in 0..cmd.aliases.len() {
+            out.write_byte(b'|');
+            out.write_str(p);
+            out.write_byte(b'_');
+            out.write_str(cmd.aliases[a].as_str());
+        }
+        for a in 0..extra_aliases.len() {
+            out.write_byte(b'|');
+            out.write_str(p);
+            out.write_byte(b'_');
+            out.write_str(extra_aliases[a].as_str());
+        }
+    }
+    out.write_str(")\n      COMPREPLY=( $(compgen -W \"--help -h");
+    if cmd.version.is_some() {
+        out.write_str(" --version -V");
+    }
+    write_bash_dyn_flags(cmd.args.as_slice(), false, out);
+    for i in 0..parent_globals.len() {
+        write_bash_dyn_flags(parent_globals[i], true, out);
+    }
+    write_bash_static_flags(static_globals, out);
+    let summaries = cmd.collect_summaries();
+    for i in 0..summaries.len() {
+        out.write_byte(b' ');
+        out.write_str(summaries[i].name.as_str());
+        for j in 0..summaries[i].aliases.len() {
+            out.write_byte(b' ');
+            out.write_str(summaries[i].aliases[j].as_str());
+        }
+    }
+    out.write_str("\" -- \"$cur\") )\n      ;;\n");
+
+    let mut next_globals: Vec<&[DynArg]> = Vec::new();
+    for i in 0..parent_globals.len() {
+        next_globals.push(parent_globals[i]);
+    }
+    next_globals.push(cmd.args.as_slice());
+
+    for i in 0..cmd.subcommands.len() {
+        let sub = &cmd.subcommands[i];
+        if !sub.hidden {
+            write_bash_dyn_node(
+                Some(prefix.as_str()),
+                sub,
+                &[],
+                next_globals.as_slice(),
+                static_globals,
+                depth + 1,
+                out,
+            );
+        }
+    }
+    for i in 0..cmd.loaders.len() {
+        let items = cmd.loaders[i].list_commands();
+        for j in 0..items.len() {
+            if !items[j].hidden {
+                if let Some(loaded) = cmd.loaders[i].load_command(items[j].name.as_str()) {
+                    write_bash_dyn_node(
+                        Some(prefix.as_str()),
+                        &loaded,
+                        items[j].aliases.as_slice(),
+                        next_globals.as_slice(),
+                        static_globals,
+                        depth + 1,
+                        out,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn write_fish_dyn_arg<W: ByteSink>(
+    root_name: &str,
+    cond_expr: Option<&str>,
+    a: &DynArg,
+    out: &mut W,
+) {
+    if a.hidden {
+        return;
+    }
+    match &a.kind {
+        DynArgKind::Pos { .. } => {}
+        DynArgKind::Toggle { neg, .. } => {
+            out.write_str("complete -c ");
+            out.write_str(root_name);
+            if let Some(cond) = cond_expr {
+                out.write_str(" -n \"");
+                out.write_str(cond);
+                out.write_byte(b'"');
+            }
+            if let Some(sh) = a.short {
+                out.write_str(" -s ");
+                out.write_byte(sh);
+            }
+            if let Some(lg) = &a.long {
+                out.write_str(" -l ");
+                out.write_str(lg.as_str());
+            }
+            if a.help.as_bytes().len() > 0 {
+                out.write_str(" -d '");
+                write_fish_escaped(a.help.as_str(), out);
+                out.write_byte(b'\'');
+            }
+            out.write_byte(b'\n');
+
+            out.write_str("complete -c ");
+            out.write_str(root_name);
+            if let Some(cond) = cond_expr {
+                out.write_str(" -n \"");
+                out.write_str(cond);
+                out.write_byte(b'"');
+            }
+            out.write_str(" -l ");
+            out.write_str(neg.as_str());
+            out.write_byte(b'\n');
+        }
+        _ => {
+            out.write_str("complete -c ");
+            out.write_str(root_name);
+            if let Some(cond) = cond_expr {
+                out.write_str(" -n \"");
+                out.write_str(cond);
+                out.write_byte(b'"');
+            }
+            if let Some(sh) = a.short {
+                out.write_str(" -s ");
+                out.write_byte(sh);
+            }
+            if let Some(lg) = &a.long {
+                out.write_str(" -l ");
+                out.write_str(lg.as_str());
+            }
+            match &a.kind {
+                DynArgKind::Opt { choices, .. } => {
+                    out.write_str(" -r");
+                    if choices.len() > 0 {
+                        out.write_str(" -f -a \"");
+                        for i in 0..choices.len() {
+                            if i > 0 {
+                                out.write_byte(b' ');
+                            }
+                            out.write_str(choices[i].as_str());
+                        }
+                        out.write_byte(b'"');
+                    }
+                }
+                _ => {}
+            }
+            if a.help.as_bytes().len() > 0 {
+                out.write_str(" -d '");
+                write_fish_escaped(a.help.as_str(), out);
+                out.write_byte(b'\'');
+            }
+            out.write_byte(b'\n');
+        }
+    }
+    for j in 0..a.aliases.len() {
+        out.write_str("complete -c ");
+        out.write_str(root_name);
+        if let Some(cond) = cond_expr {
+            out.write_str(" -n \"");
+            out.write_str(cond);
+            out.write_byte(b'"');
+        }
+        out.write_str(" -l ");
+        out.write_str(a.aliases[j].as_str());
+        out.write_byte(b'\n');
+    }
+}
+
+fn extend_fish_cond(parent_cond: Option<&str>, name: &str, aliases: &[String]) -> String {
+    let mut s = String::new();
+    if let Some(p) = parent_cond {
+        s.push_str(p);
+        s.push_str("; and ");
+    }
+    s.push_str("__fish_seen_subcommand_from ");
+    s.push_str(name);
+    for i in 0..aliases.len() {
+        s.push(' ');
+        s.push_str(aliases[i].as_str());
+    }
+    s
+}
+
+#[inline(never)]
+fn write_fish_dyn_node<W: ByteSink>(
+    root_name: &str,
+    parent_cond: Option<&str>,
+    cmd: &DynCommand,
+    depth: usize,
+    out: &mut W,
+) {
+    if depth >= 8 {
+        return;
+    }
+    for i in 0..cmd.args.len() {
+        write_fish_dyn_arg(root_name, parent_cond, &cmd.args[i], out);
+    }
+    let summaries = cmd.collect_summaries();
+    let mut sub_guard = String::new();
+    if let Some(p) = parent_cond {
+        sub_guard.push_str(p);
+        if summaries.len() > 0 {
+            sub_guard.push_str("; and not __fish_seen_subcommand_from");
+            for i in 0..summaries.len() {
+                sub_guard.push(' ');
+                sub_guard.push_str(summaries[i].name.as_str());
+                for j in 0..summaries[i].aliases.len() {
+                    sub_guard.push(' ');
+                    sub_guard.push_str(summaries[i].aliases[j].as_str());
+                }
+            }
+        }
+    } else {
+        sub_guard.push_str("__fish_use_subcommand");
+    }
+    for i in 0..summaries.len() {
+        let s = &summaries[i];
+        out.write_str("complete -c ");
+        out.write_str(root_name);
+        out.write_str(" -n \"");
+        out.write_str(sub_guard.as_str());
+        out.write_str("\" -f -a ");
+        out.write_str(s.name.as_str());
+        if s.about.as_bytes().len() > 0 {
+            out.write_str(" -d '");
+            write_fish_escaped(s.about.as_str(), out);
+            out.write_byte(b'\'');
+        }
+        out.write_byte(b'\n');
+        for j in 0..s.aliases.len() {
+            out.write_str("complete -c ");
+            out.write_str(root_name);
+            out.write_str(" -n \"");
+            out.write_str(sub_guard.as_str());
+            out.write_str("\" -f -a ");
+            out.write_str(s.aliases[j].as_str());
+            out.write_byte(b'\n');
+        }
+    }
+    for i in 0..cmd.subcommands.len() {
+        let sub = &cmd.subcommands[i];
+        if !sub.hidden {
+            let next_cond = extend_fish_cond(
+                parent_cond,
+                sub.name.as_str(),
+                sub.aliases.as_slice(),
+            );
+            write_fish_dyn_node(root_name, Some(next_cond.as_str()), sub, depth + 1, out);
+        }
+    }
+    for i in 0..cmd.loaders.len() {
+        let items = cmd.loaders[i].list_commands();
+        for j in 0..items.len() {
+            if !items[j].hidden {
+                if let Some(loaded) = cmd.loaders[i].load_command(items[j].name.as_str()) {
+                    let mut all_aliases = loaded.aliases.clone();
+                    for k in 0..items[j].aliases.len() {
+                        all_aliases.push(items[j].aliases[k].clone());
+                    }
+                    let next_cond = extend_fish_cond(
+                        parent_cond,
+                        loaded.name.as_str(),
+                        all_aliases.as_slice(),
+                    );
+                    write_fish_dyn_node(
+                        root_name,
+                        Some(next_cond.as_str()),
+                        &loaded,
+                        depth + 1,
+                        out,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn write_zsh_dyn_arg<W: ByteSink>(a: &DynArg, out: &mut W) {
+    if a.hidden {
+        return;
+    }
+    match &a.kind {
+        DynArgKind::Pos { .. } => {}
+        DynArgKind::Toggle { neg, .. } => {
+            if let Some(lg) = &a.long {
+                out.write_str("    '--");
+                out.write_str(lg.as_str());
+                out.write_str("[");
+                write_zsh_escaped(a.help.as_str(), out);
+                out.write_str("]' \\\n");
+            }
+            out.write_str("    '--");
+            out.write_str(neg.as_str());
+            out.write_str("' \\\n");
+        }
+        DynArgKind::Opt {
+            value_name,
+            choices,
+            ..
+        } => {
+            if let Some(lg) = &a.long {
+                out.write_str("    '--");
+                out.write_str(lg.as_str());
+                out.write_str("[");
+                write_zsh_escaped(a.help.as_str(), out);
+                out.write_str("]");
+                if choices.len() > 0 {
+                    out.write_str(":value:(");
+                    for k in 0..choices.len() {
+                        if k > 0 {
+                            out.write_byte(b' ');
+                        }
+                        out.write_str(choices[k].as_str());
+                    }
+                    out.write_byte(b')');
+                } else {
+                    out.write_byte(b':');
+                    out.write_str(value_name.as_str());
+                    out.write_byte(b':');
+                }
+                out.write_str("' \\\n");
+            } else if let Some(sh) = a.short {
+                out.write_str("    '-");
+                out.write_byte(sh);
+                out.write_str("[");
+                write_zsh_escaped(a.help.as_str(), out);
+                out.write_str("]");
+                if choices.len() > 0 {
+                    out.write_str(":value:(");
+                    for k in 0..choices.len() {
+                        if k > 0 {
+                            out.write_byte(b' ');
+                        }
+                        out.write_str(choices[k].as_str());
+                    }
+                    out.write_byte(b')');
+                } else {
+                    out.write_byte(b':');
+                    out.write_str(value_name.as_str());
+                    out.write_byte(b':');
+                }
+                out.write_str("' \\\n");
+            }
+        }
+        _ => {
+            if let Some(lg) = &a.long {
+                out.write_str("    '--");
+                out.write_str(lg.as_str());
+                out.write_str("[");
+                write_zsh_escaped(a.help.as_str(), out);
+                out.write_str("]' \\\n");
+            } else if let Some(sh) = a.short {
+                out.write_str("    '-");
+                out.write_byte(sh);
+                out.write_str("[");
+                write_zsh_escaped(a.help.as_str(), out);
+                out.write_str("]' \\\n");
+            }
+        }
+    }
+}
+
+pub fn write_dyn_completions<W: ByteSink>(shell: Shell, root: &DynCommand, out: &mut W) {
+    match shell {
+        Shell::Bash => {
+            out.write_str("_");
+            write_shell_ident(root.name.as_str(), out);
+            out.write_str(
+                "_completions() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n  local cmd=\"",
+            );
+            out.write_str(root.name.as_str());
+            out.write_str(
+                "\"\n  local i\n  for ((i=1; i<COMP_CWORD; i++)); do\n    case \"${COMP_WORDS[i]}\" in\n",
+            );
+            if has_dyn_value_flags_tree(root, 0) {
+                out.write_str("      ");
+                let mut first = true;
+                write_bash_dyn_value_flags_tree(root, &mut first, 0, out);
+                out.write_str(") ((i++)) ;;\n");
+            }
+            out.write_str(
+                "      --) break ;;\n      -*) ;;\n      *) cmd=\"${cmd}_${COMP_WORDS[i]}\" ;;\n    esac\n  done\n  case \"$cmd\" in\n",
+            );
+            write_bash_dyn_node(None, root, &[], &[], &[], 0, out);
+            out.write_str("  esac\n}\ncomplete -F _");
+            write_shell_ident(root.name.as_str(), out);
+            out.write_str("_completions ");
+            out.write_str(root.name.as_str());
+            out.write_byte(b'\n');
+        }
+        Shell::Zsh => {
+            out.write_str("#compdef ");
+            out.write_str(root.name.as_str());
+            out.write_str("\n\n_");
+            write_shell_ident(root.name.as_str(), out);
+            out.write_str("() {\n  _arguments \\\n");
+            for i in 0..root.args.len() {
+                write_zsh_dyn_arg(&root.args[i], out);
+            }
+            out.write_str("    '--help[Print help]' \\\n");
+            if root.version.is_some() {
+                out.write_str("    '--version[Print version]' \\\n");
+            }
+            let summaries = root.collect_summaries();
+            if summaries.len() > 0 {
+                out.write_str(
+                    "    '1: :->cmds' \\\n    '*::arg:->args'\n  case $state in\n    cmds)\n      local -a commands=(\n",
+                );
+                for i in 0..summaries.len() {
+                    out.write_str("        '");
+                    out.write_str(summaries[i].name.as_str());
+                    out.write_byte(b':');
+                    write_zsh_escaped(summaries[i].about.as_str(), out);
+                    out.write_str("'\n");
+                    for j in 0..summaries[i].aliases.len() {
+                        out.write_str("        '");
+                        out.write_str(summaries[i].aliases[j].as_str());
+                        out.write_byte(b':');
+                        write_zsh_escaped(summaries[i].about.as_str(), out);
+                        out.write_str("'\n");
+                    }
+                }
+                out.write_str("      )\n      _describe 'command' commands\n      ;;\n  esac\n}\n");
+            } else {
+                out.write_str("    '*:file:_files'\n}\n");
+            }
+        }
+        Shell::Fish => {
+            write_fish_dyn_node(root.name.as_str(), None, root, 0, out);
+        }
+    }
+}
+
+pub fn write_hybrid_completions<W: ByteSink>(
+    shell: Shell,
+    static_root: &'static AppSpec,
+    extra_summaries: &[CommandSummary],
+    eager_cmds: &[DynCommand],
+    loaded_cmds: &[DynCommand],
+    out: &mut W,
+) {
+    match shell {
+        Shell::Bash => {
+            out.write_str("_");
+            write_shell_ident(static_root.name, out);
+            out.write_str(
+                "_completions() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n  local cmd=\"",
+            );
+            out.write_str(static_root.name);
+            out.write_str(
+                "\"\n  local i\n  for ((i=1; i<COMP_CWORD; i++)); do\n    case \"${COMP_WORDS[i]}\" in\n",
+            );
+            let mut any_val = has_static_value_flags_tree(static_root);
+            if !any_val {
+                for i in 0..eager_cmds.len() {
+                    if has_dyn_value_flags_tree(&eager_cmds[i], 0) {
+                        any_val = true;
+                        break;
+                    }
+                }
+            }
+            if !any_val {
+                for i in 0..loaded_cmds.len() {
+                    if has_dyn_value_flags_tree(&loaded_cmds[i], 0) {
+                        any_val = true;
+                        break;
+                    }
+                }
+            }
+            if any_val {
+                out.write_str("      ");
+                let mut first = true;
+                write_bash_static_value_flags_tree(static_root, &mut first, out);
+                for i in 0..eager_cmds.len() {
+                    write_bash_dyn_value_flags_tree(&eager_cmds[i], &mut first, 0, out);
+                }
+                for i in 0..loaded_cmds.len() {
+                    write_bash_dyn_value_flags_tree(&loaded_cmds[i], &mut first, 0, out);
+                }
+                out.write_str(") ((i++)) ;;\n");
+            }
+            out.write_str(
+                "      --) break ;;\n      -*) ;;\n      *) cmd=\"${cmd}_${COMP_WORDS[i]}\" ;;\n    esac\n  done\n  case \"$cmd\" in\n    ",
+            );
+            out.write_str(static_root.name);
+            out.write_str(")\n      COMPREPLY=( $(compgen -W \"--help -h");
+            if static_root.version.is_some() {
+                out.write_str(" --version -V");
+            }
+            write_bash_static_flags(static_root.args, out);
+            write_bash_static_flags(static_root.globals, out);
+            for i in 0..static_root.commands.len() {
+                if !static_root.commands[i].hidden {
+                    out.write_byte(b' ');
+                    out.write_str(static_root.commands[i].name);
+                    let als = static_root.commands[i].aliases;
+                    for j in 0..als.len() {
+                        out.write_byte(b' ');
+                        out.write_str(als[j]);
+                    }
+                }
+            }
+            for i in 0..extra_summaries.len() {
+                out.write_byte(b' ');
+                out.write_str(extra_summaries[i].name.as_str());
+                for j in 0..extra_summaries[i].aliases.len() {
+                    out.write_byte(b' ');
+                    out.write_str(extra_summaries[i].aliases[j].as_str());
+                }
+            }
+            out.write_str("\" -- \"$cur\") )\n      ;;\n");
+            let mut stack: [Option<(&'static AppSpec, &'static [&'static str])>; 32] = [None; 32];
+            let mut top: usize = 0;
+            for i in 0..static_root.commands.len() {
+                if !static_root.commands[i].hidden && top < 32 {
+                    stack[top] = Some((
+                        static_root.commands[i].spec,
+                        static_root.commands[i].aliases,
+                    ));
+                    top += 1;
+                }
+            }
+            for _ in 0..64 {
+                if top == 0 {
+                    break;
+                }
+                top -= 1;
+                if top >= 32 {
+                    break;
+                }
+                let Some((sub, sub_aliases)) = stack[top] else {
+                    continue;
+                };
+                out.write_str("    ");
+                write_static_parent_path(sub, b'_', out);
+                out.write_str(sub.name);
+                for a in 0..sub_aliases.len() {
+                    out.write_byte(b'|');
+                    write_static_parent_path(sub, b'_', out);
+                    out.write_str(sub_aliases[a]);
+                }
+                out.write_str(")\n      COMPREPLY=( $(compgen -W \"--help -h");
+                if sub.version.is_some() {
+                    out.write_str(" --version -V");
+                }
+                write_bash_static_flags(sub.args, out);
+                write_bash_static_flags(sub.globals, out);
+                write_bash_static_ancestors(sub, out);
+                let cmds = sub.commands;
+                for i in 0..cmds.len() {
+                    if !cmds[i].hidden {
+                        out.write_byte(b' ');
+                        out.write_str(cmds[i].name);
+                        let als = cmds[i].aliases;
+                        for j in 0..als.len() {
+                            out.write_byte(b' ');
+                            out.write_str(als[j]);
+                        }
+                    }
+                }
+                out.write_str("\" -- \"$cur\") )\n      ;;\n");
+                for i in 0..sub.commands.len() {
+                    if !sub.commands[i].hidden && top < 32 {
+                        stack[top] = Some((sub.commands[i].spec, sub.commands[i].aliases));
+                        top += 1;
+                    }
+                }
+            }
+            for i in 0..eager_cmds.len() {
+                write_bash_dyn_node(
+                    Some(static_root.name),
+                    &eager_cmds[i],
+                    &[],
+                    &[],
+                    static_root.globals,
+                    0,
+                    out,
+                );
+            }
+            for i in 0..loaded_cmds.len() {
+                let extra_als = summary_aliases_for(extra_summaries, loaded_cmds[i].name.as_str());
+                write_bash_dyn_node(
+                    Some(static_root.name),
+                    &loaded_cmds[i],
+                    extra_als,
+                    &[],
+                    static_root.globals,
+                    0,
+                    out,
+                );
+            }
+            out.write_str("  esac\n}\ncomplete -F _");
+            write_shell_ident(static_root.name, out);
+            out.write_str("_completions ");
+            out.write_str(static_root.name);
+            out.write_byte(b'\n');
+        }
+        Shell::Fish => {
+            clasp_complete::write_completions(Shell::Fish, static_root, out);
+            for i in 0..extra_summaries.len() {
+                out.write_str("complete -c ");
+                out.write_str(static_root.name);
+                out.write_str(" -n \"__fish_use_subcommand\" -f -a ");
+                out.write_str(extra_summaries[i].name.as_str());
+                if extra_summaries[i].about.as_bytes().len() > 0 {
+                    out.write_str(" -d '");
+                    write_fish_escaped(extra_summaries[i].about.as_str(), out);
+                    out.write_byte(b'\'');
+                }
+                out.write_byte(b'\n');
+                for j in 0..extra_summaries[i].aliases.len() {
+                    out.write_str("complete -c ");
+                    out.write_str(static_root.name);
+                    out.write_str(" -n \"__fish_use_subcommand\" -f -a ");
+                    out.write_str(extra_summaries[i].aliases[j].as_str());
+                    out.write_byte(b'\n');
+                }
+            }
+            for i in 0..eager_cmds.len() {
+                let cond = extend_fish_cond(
+                    None,
+                    eager_cmds[i].name.as_str(),
+                    eager_cmds[i].aliases.as_slice(),
+                );
+                write_fish_dyn_node(
+                    static_root.name,
+                    Some(cond.as_str()),
+                    &eager_cmds[i],
+                    0,
+                    out,
+                );
+            }
+            for i in 0..loaded_cmds.len() {
+                let mut all_als = loaded_cmds[i].aliases.clone();
+                let extra_als = summary_aliases_for(extra_summaries, loaded_cmds[i].name.as_str());
+                for k in 0..extra_als.len() {
+                    all_als.push(extra_als[k].clone());
+                }
+                let cond = extend_fish_cond(None, loaded_cmds[i].name.as_str(), all_als.as_slice());
+                write_fish_dyn_node(
+                    static_root.name,
+                    Some(cond.as_str()),
+                    &loaded_cmds[i],
+                    0,
+                    out,
+                );
+            }
+        }
+        Shell::Zsh => {
+            out.write_str("#compdef ");
+            out.write_str(static_root.name);
+            out.write_str("\n\n_");
+            write_shell_ident(static_root.name, out);
+            out.write_str("() {\n  _arguments \\\n");
+            for i in 0..static_root.globals.len() {
+                write_zsh_spec(&static_root.globals[i], out);
+            }
+            for i in 0..static_root.args.len() {
+                write_zsh_spec(&static_root.args[i], out);
+            }
+            out.write_str("    '--help[Print help]' \\\n");
+            if static_root.version.is_some() {
+                out.write_str("    '--version[Print version]' \\\n");
+            }
+            out.write_str(
+                "    '1: :->cmds' \\\n    '*::arg:->args'\n  case $state in\n    cmds)\n      local -a commands=(\n",
+            );
+            for i in 0..static_root.commands.len() {
+                if static_root.commands[i].hidden {
+                    continue;
+                }
+                out.write_str("        '");
+                out.write_str(static_root.commands[i].name);
+                out.write_byte(b':');
+                write_zsh_escaped(static_root.commands[i].help, out);
+                out.write_str("'\n");
+                let als = static_root.commands[i].aliases;
+                for j in 0..als.len() {
+                    out.write_str("        '");
+                    out.write_str(als[j]);
+                    out.write_byte(b':');
+                    write_zsh_escaped(static_root.commands[i].help, out);
+                    out.write_str("'\n");
+                }
+            }
+            for i in 0..extra_summaries.len() {
+                out.write_str("        '");
+                out.write_str(extra_summaries[i].name.as_str());
+                out.write_byte(b':');
+                write_zsh_escaped(extra_summaries[i].about.as_str(), out);
+                out.write_str("'\n");
+                for j in 0..extra_summaries[i].aliases.len() {
+                    out.write_str("        '");
+                    out.write_str(extra_summaries[i].aliases[j].as_str());
+                    out.write_byte(b':');
+                    write_zsh_escaped(extra_summaries[i].about.as_str(), out);
+                    out.write_str("'\n");
+                }
+            }
+            out.write_str("      )\n      _describe 'command' commands\n      ;;\n  esac\n}\n");
+        }
+    }
+}

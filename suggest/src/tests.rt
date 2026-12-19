@@ -1,0 +1,144 @@
+use clasp_core::{AncestorSpec, AppSpec, ArgKind, Spec, SubcmdSpec, bytes_eq};
+use crate::{edit_distance, suggest_command, suggest_distance, suggest_flag};
+
+fn check(cond: bool)
+    panics_only_if { ⊤ }
+{
+    if !cond {
+        abort();
+    }
+}
+
+const ROOT_GLOBALS: [Spec; 3] = [
+    Spec {
+        short: Some("v"),
+        long: Some("verbose"),
+        aliases: &[],
+        kind: ArgKind::Count,
+        help: "",
+        heading: None,
+        global: true,
+        hidden: false,
+        allow_hyphen: false,
+    },
+    Spec {
+        short: None,
+        long: Some("color"),
+        aliases: &["colour"],
+        kind: ArgKind::Toggle {
+            neg: "no-color",
+            default_on: true,
+            env: None,
+        },
+        help: "",
+        heading: None,
+        global: true,
+        hidden: false,
+        allow_hyphen: false,
+    },
+    Spec {
+        short: None,
+        long: Some("id"),
+        aliases: &[],
+        kind: ArgKind::Flag { env: None },
+        help: "",
+        heading: None,
+        global: true,
+        hidden: false,
+        allow_hyphen: false,
+    },
+];
+
+const ROOT_ANCESTOR: AncestorSpec = AncestorSpec {
+    name: "rzip",
+    globals: &ROOT_GLOBALS,
+    parent: None,
+};
+
+const CHILD_SPEC: AppSpec = AppSpec {
+    name: "compress",
+    version: None,
+    about: "",
+    long_about: None,
+    after_help: None,
+    parent: Some(&ROOT_ANCESTOR),
+    args: &[],
+    globals: &[],
+    commands: &[],
+    subcommand_required: false,
+};
+
+const CMDS: [SubcmdSpec; 1] = [SubcmdSpec {
+    name: "compress",
+    aliases: &["zip"],
+    help: "",
+    hidden: false,
+    spec: &CHILD_SPEC,
+}];
+
+const ROOT_SPEC: AppSpec = AppSpec {
+    name: "rzip",
+    version: Some("0.1.0"),
+    about: "",
+    long_about: None,
+    after_help: None,
+    parent: None,
+    args: &[],
+    globals: &ROOT_GLOBALS,
+    commands: &CMDS,
+    subcommand_required: true,
+};
+
+#[test]
+fn edit_distance_handles_typos_and_transpositions()
+    panics_only_if { ⊤ }
+{
+    check(edit_distance(b"verbose", b"verbos") == 1);
+    check(edit_distance(b"verbose", b"vebrose") == 1);
+    check(edit_distance(b"no-color", b"no-clor") == 1);
+    check(edit_distance(b"abc", b"xyz") == 3);
+    check(edit_distance(b"ABC", b"abc") == 3);
+    check(suggest_distance(b"x", b"id").is_none());
+    check(suggest_distance(b"VERBOSE", b"verbose") == Some(0));
+    check(suggest_distance(b"VERBOS", b"verbose") == Some(1));
+}
+
+#[test]
+fn suggests_inherited_globals_toggles_aliases_and_commands()
+    panics_only_if { ⊤ }
+{
+    check(match suggest_flag(&CHILD_SPEC, b"verbos") {
+        Some(s) => bytes_eq(s.as_bytes(), b"verbose"),
+        None => false,
+    });
+    check(match suggest_flag(&CHILD_SPEC, b"VERBOSE") {
+        Some(s) => bytes_eq(s.as_bytes(), b"verbose"),
+        None => false,
+    });
+    check(match suggest_flag(&CHILD_SPEC, b"VERBOS") {
+        Some(s) => bytes_eq(s.as_bytes(), b"verbose"),
+        None => false,
+    });
+    check(match suggest_flag(&CHILD_SPEC, b"no-clor") {
+        Some(s) => bytes_eq(s.as_bytes(), b"no-color"),
+        None => false,
+    });
+    check(match suggest_flag(&CHILD_SPEC, b"coloure") {
+        Some(s) => bytes_eq(s.as_bytes(), b"colour"),
+        None => false,
+    });
+    check(suggest_flag(&CHILD_SPEC, b"zzzzzz").is_none());
+    check(suggest_flag(&CHILD_SPEC, b"x").is_none());
+    check(match suggest_command(&ROOT_SPEC, b"compres") {
+        Some(s) => bytes_eq(s.as_bytes(), b"compress"),
+        None => false,
+    });
+    check(match suggest_command(&ROOT_SPEC, b"zp") {
+        Some(s) => bytes_eq(s.as_bytes(), b"zip"),
+        None => false,
+    });
+    check(match suggest_flag(&ROOT_SPEC, b"compress") {
+        Some(s) => bytes_eq(s.as_bytes(), b"compress"),
+        None => false,
+    });
+}

@@ -1,0 +1,137 @@
+use clasp_core::{AncestorSpec, ArgKind, Spec};
+use clasp_suggest::suggest_distance;
+use crate::command::DynCommand;
+use crate::help::DynAncestor;
+use crate::schema::{DynArg, DynArgKind};
+
+fn check_cand(input: &[u8], cand: &str, best_dist: &mut u8, best: &mut Option<String>) {
+    if let Some(d) = suggest_distance(input, cand.as_bytes()) {
+        if d < *best_dist {
+            *best_dist = d;
+            *best = Some(String::from(cand));
+        }
+    }
+}
+
+fn scan_dyn_args(
+    args: &[DynArg],
+    globals_only: bool,
+    input: &[u8],
+    best_dist: &mut u8,
+    best: &mut Option<String>,
+) {
+    for i in 0..args.len() {
+        let a = &args[i];
+        if a.hidden || (globals_only && !a.global) {
+            continue;
+        }
+        if let Some(lg) = &a.long {
+            check_cand(input, lg.as_str(), best_dist, best);
+        }
+        for j in 0..a.aliases.len() {
+            check_cand(input, a.aliases[j].as_str(), best_dist, best);
+        }
+        match &a.kind {
+            DynArgKind::Toggle { neg, .. } => {
+                check_cand(input, neg.as_str(), best_dist, best);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn scan_static_specs(specs: &[Spec], input: &[u8], best_dist: &mut u8, best: &mut Option<String>) {
+    for i in 0..specs.len() {
+        if specs[i].hidden {
+            continue;
+        }
+        if let Some(lg) = specs[i].long {
+            check_cand(input, lg, best_dist, best);
+        }
+        let aliases = specs[i].aliases;
+        for j in 0..aliases.len() {
+            check_cand(input, aliases[j], best_dist, best);
+        }
+        match specs[i].kind {
+            ArgKind::Toggle { neg, .. } => {
+                check_cand(input, neg, best_dist, best);
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn suggest_dyn_flag(
+    cmd: &DynCommand,
+    ancestor: Option<&DynAncestor<'_>>,
+    static_parent: Option<&'static AncestorSpec>,
+    input: &[u8],
+) -> Option<String> {
+    if input.len() == 0 {
+        return None;
+    }
+    let mut best_dist: u8 = 3;
+    let mut best: Option<String> = None;
+
+    scan_dyn_args(cmd.args.as_slice(), false, input, &mut best_dist, &mut best);
+    check_cand(input, "help", &mut best_dist, &mut best);
+    if cmd.version.is_some() {
+        check_cand(input, "version", &mut best_dist, &mut best);
+    }
+
+    let mut cur = ancestor;
+    let mut st = static_parent;
+    for _ in 0..16 {
+        let Some(node) = cur else {
+            break;
+        };
+        scan_dyn_args(node.args, true, input, &mut best_dist, &mut best);
+        if st.is_none() {
+            st = node.static_parent;
+        }
+        cur = node.parent;
+    }
+    for _ in 0..16 {
+        let Some(node) = st else {
+            break;
+        };
+        scan_static_specs(node.globals, input, &mut best_dist, &mut best);
+        st = node.parent;
+    }
+
+    if best.is_none() {
+        let summaries = cmd.collect_summaries();
+        for i in 0..summaries.len() {
+            check_cand(input, summaries[i].name.as_str(), &mut best_dist, &mut best);
+        }
+    }
+
+    best
+}
+
+pub fn suggest_dyn_command(cmd: &DynCommand, input: &[u8]) -> Option<String> {
+    if input.len() == 0 {
+        return None;
+    }
+    let mut best_dist: u8 = 3;
+    let mut best: Option<String> = None;
+    let summaries = cmd.collect_summaries();
+    for i in 0..summaries.len() {
+        check_cand(input, summaries[i].name.as_str(), &mut best_dist, &mut best);
+        for j in 0..summaries[i].aliases.len() {
+            check_cand(
+                input,
+                summaries[i].aliases[j].as_str(),
+                &mut best_dist,
+                &mut best,
+            );
+        }
+    }
+    if summaries.len() > 0 {
+        check_cand(input, "help", &mut best_dist, &mut best);
+    }
+    if best.is_none() {
+        scan_dyn_args(cmd.args.as_slice(), false, input, &mut best_dist, &mut best);
+    }
+    best
+}

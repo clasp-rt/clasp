@@ -1,0 +1,1423 @@
+use clasp::{VecSink, lookup_env};
+use clasp_core::{
+    AncestorSpec, AppSpec, ArgStream, ChainedGlobals, Error, ErrorKind, GlobalSink, LexError,
+    Lexer, SplitByte, Token, ValuePolicy, bytes_eq, bytes_eq_ignore_ascii_case, parse_env_toggle,
+};
+use clasp_fmt::{LayoutConfig, Theme};
+use core::str::from_utf8;
+use crate::command::DynCommand;
+use crate::error::{DynError, DynOutcome};
+use crate::help::{DynAncestor, write_dyn_help_mode, write_dyn_usage_line};
+use crate::matches::{MatchEntry, MatchedValue, Matches, ValueSource};
+use crate::schema::{ArgValidator, DynArg, DynArgKind, DynRule};
+use crate::suggest::{suggest_dyn_command, suggest_dyn_flag};
+
+const SENTINEL_SPEC: AppSpec = AppSpec {
+    name: "",
+    version: None,
+    about: "",
+    long_about: None,
+    after_help: None,
+    parent: None,
+    args: &[],
+    globals: &[],
+    commands: &[],
+    subcommand_required: false,
+};
+
+#[derive(Drop)]
+struct DynSlot {
+    flag: bool,
+    count: u64,
+    toggle: Option<bool>,
+    single: Option<Vec<u8>>,
+    many: Vec<Vec<u8>>,
+    source: ValueSource,
+    seen: bool,
+}
+
+impl DynSlot {
+    fn new() -> DynSlot {
+        DynSlot {
+            flag: false,
+            count: 0,
+            toggle: None,
+            single: None,
+            many: Vec::new(),
+            source: ValueSource::Default,
+            seen: false,
+        }
+    }
+}
+
+fn format_choices(choices: &[String]) -> String {
+    let mut s = String::from("expected one of: ");
+    for i in 0..choices.len() {
+        if i > 0 {
+            s.push_str(", ");
+        }
+        s.push_str(choices[i].as_str());
+    }
+    s
+}
+
+fn check_choices(choices: &[String], ignore_case: bool, raw: &[u8]) -> bool {
+    if choices.len() == 0 {
+        return true;
+    }
+    for i in 0..choices.len() {
+        if ignore_case {
+            if bytes_eq_ignore_ascii_case(raw, choices[i].as_bytes()) {
+                return true;
+            }
+        } else {
+            if bytes_eq(raw, choices[i].as_bytes()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn validate_raw(
+    choices: &[String],
+    ignore_case: bool,
+    validator: Option<ArgValidator>,
+    target_name: &[u8],
+    raw: &[u8],
+) -> Result<(), DynError>
+where
+    ArgValidator: Unconditional,
+{
+    if !check_choices(choices, ignore_case, raw) {
+        let msg = format_choices(choices);
+        return Err(DynError::new(ErrorKind::InvalidValue, target_name, msg.as_str()));
+    }
+    if let Some(f) = validator {
+        if let Err(msg) = f(raw) {
+            return Err(DynError::new(ErrorKind::InvalidValue, target_name, msg));
+        }
+    }
+    Ok(())
+}
+
+fn arg_matches_short(arg: &DynArg, ch: u8) -> bool {
+    if arg.short == Some(ch) {
+        return true;
+    }
+    for i in 0..arg.short_aliases.len() {
+        if arg.short_aliases[i] == ch {
+            return true;
+        }
+    }
+    false
+}
+
+fn arg_matches_long(arg: &DynArg, name: &[u8]) -> bool {
+    if let Some(lg) = &arg.long {
+        if bytes_eq(lg.as_bytes(), name) {
+            return true;
+        }
+    }
+    for i in 0..arg.aliases.len() {
+        if bytes_eq(arg.aliases[i].as_bytes(), name) {
+            return true;
+        }
+    }
+    for i in 0..arg.hidden_aliases.len() {
+        if bytes_eq(arg.hidden_aliases[i].as_bytes(), name) {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline(never)]
+fn push_opt_values(
+    slot: &mut DynSlot,
+    multi: bool,
+    delim: Option<u8>,
+    choices: &[String],
+    ignore_case: bool,
+    validator: Option<ArgValidator>,
+    target_name: &[u8],
+    raw: &[u8],
+    src: ValueSource,
+) -> Result<usize, DynError>
+where
+    ArgValidator: Unconditional,
+{
+    let mut added: usize = 0;
+    if multi {
+        if let Some(d) = delim {
+            let mut sp = SplitByte::new(raw, d);
+            for _ in 0..(raw.len() + 1) {
+                let Some(part) = sp.next_part() else {
+                    break;
+                };
+                validate_raw(choices, ignore_case, validator, target_name, part)?;
+                slot.many.push(part.to_vec());
+                added = added.saturating_add(1);
+            }
+        } else {
+            validate_raw(choices, ignore_case, validator, target_name, raw)?;
+            slot.many.push(raw.to_vec());
+            added = 1;
+        }
+    } else {
+        validate_raw(choices, ignore_case, validator, target_name, raw)?;
+        slot.single = Some(raw.to_vec());
+        added = 1;
+    }
+    slot.source = src;
+    slot.seen = true;
+    Ok(added)
+}
+
+#[inline(never)]
+fn apply_arg_match<'a, S: ArgStream<'a> + Drop>(
+    arg: &DynArg,
+    slot: &mut DynSlot,
+    cmd_override_self: bool,
+    cmd_allow_neg: bool,
+    is_neg_toggle: bool,
+    target_name: &[u8],
+    lex: &mut Lexer<'a, S>,
+) -> Result<(), DynError> {
+    let can_override = cmd_override_self || arg.overrides_self;
+    match &arg.kind {
+        DynArgKind::Flag { .. } => {
+            if let Some(v) = lex.reject_attached() {
+                return Err(DynError::new(ErrorKind::UnexpectedValue, v, ""));
+            }
+            if !can_override && slot.seen {
+                return Err(DynError::new(ErrorKind::DuplicateArg, target_name, ""));
+            }
+            slot.flag = true;
+            slot.source = ValueSource::Cli;
+            slot.seen = true;
+            Ok(())
+        }
+        DynArgKind::Count => {
+            if let Some(v) = lex.reject_attached() {
+                return Err(DynError::new(ErrorKind::UnexpectedValue, v, ""));
+            }
+            slot.count = slot.count.saturating_add(1);
+            slot.source = ValueSource::Cli;
+            slot.seen = true;
+            Ok(())
+        }
+        DynArgKind::Toggle { .. } => {
+            if let Some(v) = lex.reject_attached() {
+                return Err(DynError::new(ErrorKind::UnexpectedValue, v, ""));
+            }
+            slot.toggle = Some(!is_neg_toggle);
+            slot.source = ValueSource::Cli;
+            slot.seen = true;
+            Ok(())
+        }
+        DynArgKind::Opt {
+            default_missing_value,
+            multi,
+            require_equals,
+            value_delimiter,
+            min_values,
+            max_values,
+            choices,
+            ignore_case,
+            validator,
+            ..
+        } => {
+            if !*multi && !can_override && slot.seen {
+                return Err(DynError::new(ErrorKind::DuplicateArg, target_name, ""));
+            }
+            let policy = if *require_equals {
+                ValuePolicy::RequireEquals
+            } else if arg.allow_hyphen_values {
+                ValuePolicy::AllowHyphen
+            } else if arg.allow_negative_numbers || cmd_allow_neg {
+                ValuePolicy::NegativeNumbers
+            } else {
+                ValuePolicy::Strict
+            };
+
+            let was_attached = lex.has_attached();
+            let first = lex.take_value_with(policy);
+            match first {
+                None => {
+                    if let Some(dm) = default_missing_value {
+                        push_opt_values(
+                            slot,
+                            *multi,
+                            *value_delimiter,
+                            choices.as_slice(),
+                            *ignore_case,
+                            *validator,
+                            target_name,
+                            dm.as_bytes(),
+                            ValueSource::Cli,
+                        )?;
+                        return Ok(());
+                    }
+                    if *min_values == 0 {
+                        slot.source = ValueSource::Cli;
+                        slot.seen = true;
+                        return Ok(());
+                    }
+                    if *require_equals {
+                        return Err(DynError::new(ErrorKind::RequiresEquals, target_name, ""));
+                    }
+                    return Err(DynError::new(ErrorKind::MissingValue, target_name, ""));
+                }
+                Some(raw) => {
+                    let mut got = push_opt_values(
+                        slot,
+                        *multi,
+                        *value_delimiter,
+                        choices.as_slice(),
+                        *ignore_case,
+                        *validator,
+                        target_name,
+                        raw,
+                        ValueSource::Cli,
+                    )?;
+                    let max_lim = *max_values;
+                    let want_more = max_lim == 0 || got < max_lim;
+                    if *multi && want_more && !*require_equals && !was_attached {
+                        let extra_policy = if arg.allow_hyphen_values {
+                            ValuePolicy::AllowHyphen
+                        } else if arg.allow_negative_numbers || cmd_allow_neg {
+                            ValuePolicy::NegativeNumbers
+                        } else {
+                            ValuePolicy::Strict
+                        };
+                        let bound: usize = if max_lim == 0 { 1024 } else { max_lim };
+                        for _ in 0..bound {
+                            if max_lim > 0 && got >= max_lim {
+                                break;
+                            }
+                            let Some(next_raw) = lex.take_value_with(extra_policy) else {
+                                break;
+                            };
+                            let added = push_opt_values(
+                                slot,
+                                *multi,
+                                *value_delimiter,
+                                choices.as_slice(),
+                                *ignore_case,
+                                *validator,
+                                target_name,
+                                next_raw,
+                                ValueSource::Cli,
+                            )?;
+                            got = got.saturating_add(added);
+                        }
+                    }
+                    if got < *min_values {
+                        return Err(DynError::new(ErrorKind::TooFewValues, target_name, ""));
+                    }
+                    let has_explicit_cap = max_lim > 1
+                        || (max_lim == 1 && value_delimiter.is_none());
+                    if has_explicit_cap && got > max_lim {
+                        return Err(DynError::new(ErrorKind::TooManyValues, target_name, ""));
+                    }
+                }
+            }
+            Ok(())
+        }
+        DynArgKind::Pos { .. } => Ok(()),
+    }
+}
+
+fn try_consume_from_args<'a, S: ArgStream<'a> + Drop>(
+    args: &[DynArg],
+    slots: &mut [DynSlot],
+    globals_only: bool,
+    cmd_override_self: bool,
+    cmd_allow_neg: bool,
+    tok: Token<'a>,
+    lex: &mut Lexer<'a, S>,
+) -> Result<bool, DynError> {
+    let n = if args.len() < slots.len() {
+        args.len()
+    } else {
+        slots.len()
+    };
+    match tok {
+        Token::Short(b) => {
+            for i in 0..n {
+                if globals_only && !args[i].global {
+                    continue;
+                }
+                match &args[i].kind {
+                    DynArgKind::Pos { .. } => continue,
+                    _ => {}
+                }
+                if arg_matches_short(&args[i], b) {
+                    apply_arg_match(
+                        &args[i],
+                        &mut slots[i],
+                        cmd_override_self,
+                        cmd_allow_neg,
+                        false,
+                        args[i].id.as_bytes(),
+                        lex,
+                    )?;
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Token::Long(name) => {
+            for i in 0..n {
+                if globals_only && !args[i].global {
+                    continue;
+                }
+                match &args[i].kind {
+                    DynArgKind::Pos { .. } => continue,
+                    _ => {}
+                }
+                if arg_matches_long(&args[i], name) {
+                    apply_arg_match(
+                        &args[i],
+                        &mut slots[i],
+                        cmd_override_self,
+                        cmd_allow_neg,
+                        false,
+                        name,
+                        lex,
+                    )?;
+                    return Ok(true);
+                }
+                match &args[i].kind {
+                    DynArgKind::Toggle { neg, .. } => {
+                        if bytes_eq(neg.as_bytes(), name) {
+                            apply_arg_match(
+                                &args[i],
+                                &mut slots[i],
+                                cmd_override_self,
+                                cmd_allow_neg,
+                                true,
+                                name,
+                                lex,
+                            )?;
+                            return Ok(true);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(false)
+        }
+        Token::Value(_) => Ok(false),
+    }
+}
+
+#[derive_where(Drop)]
+struct DynLocalGlobals<'c, 's> {
+    args: &'c [DynArg],
+    slots: &'s mut [DynSlot],
+    override_self: bool,
+    allow_neg: bool,
+    err: &'s mut Option<DynError>,
+}
+
+impl<'a, 'c, 's> GlobalSink<'a> for DynLocalGlobals<'c, 's> {
+    fn consume_global<S: ArgStream<'a> + Drop>(
+        &mut self,
+        tok: Token<'a>,
+        lex: &mut Lexer<'a, S>,
+    ) -> Result<bool, Error<'a>> {
+        match try_consume_from_args(
+            self.args,
+            self.slots,
+            true,
+            self.override_self,
+            self.allow_neg,
+            tok,
+            lex,
+        ) {
+            Ok(b) => Ok(b),
+            Err(e) => {
+                let kind = e.kind;
+                *self.err = Some(e);
+                Err(Error::new(kind, b"", "", &SENTINEL_SPEC))
+            }
+        }
+    }
+}
+
+fn core_err_to_dyn(err: Error<'_>) -> DynError {
+    if let Some(ch) = err.short {
+        DynError::unknown_short(ch)
+    } else {
+        DynError::new(err.kind, err.target, err.detail)
+    }
+}
+
+fn seen_by_id(args: &[DynArg], slots: &[DynSlot], id: &str) -> bool {
+    let n = if args.len() < slots.len() {
+        args.len()
+    } else {
+        slots.len()
+    };
+    for i in 0..n {
+        if bytes_eq(args[i].id.as_bytes(), id.as_bytes()) {
+            return slots[i].seen;
+        }
+    }
+    false
+}
+
+fn join_names(names: &[String]) -> String {
+    let mut out = String::new();
+    for i in 0..names.len() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(names[i].as_str());
+    }
+    out
+}
+
+#[inline(never)]
+fn render_usage_string(
+    cmd: &DynCommand,
+    ancestor: Option<&DynAncestor<'_>>,
+    static_parent: Option<&'static AncestorSpec>,
+) -> String {
+    let mut sink = VecSink::new();
+    write_dyn_usage_line(cmd, ancestor, static_parent, &Theme::PLAIN, &mut sink);
+    match String::from_utf8(sink.as_bytes().to_vec()) {
+        Ok(s) => s,
+        Err(_) => String::new(),
+    }
+}
+
+#[inline(never)]
+fn render_help_string(
+    cmd: &DynCommand,
+    ancestor: Option<&DynAncestor<'_>>,
+    static_parent: Option<&'static AncestorSpec>,
+    short_mode: bool,
+    layout: &LayoutConfig,
+) -> String {
+    let mut sink = VecSink::new();
+    write_dyn_help_mode(cmd, ancestor, static_parent, short_mode, layout, &mut sink);
+    match String::from_utf8(sink.as_bytes().to_vec()) {
+        Ok(s) => s,
+        Err(_) => String::new(),
+    }
+}
+
+fn load_from_cmd_loaders(cmd: &DynCommand, raw: &[u8]) -> Option<DynCommand> {
+    let Ok(name_str) = from_utf8(raw) else {
+        return None;
+    };
+    for i in 0..cmd.loaders.len() {
+        if let Some(loaded) = cmd.loaders[i].load_command(name_str) {
+            return Some(loaded);
+        }
+        let items = cmd.loaders[i].list_commands();
+        for j in 0..items.len() {
+            if items[j].matches_name(raw) {
+                if let Some(loaded) = cmd.loaders[i].load_command(items[j].name.as_str()) {
+                    return Some(loaded);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_dyn_help<'a, S: ArgStream<'a> + Drop>(
+    cmd: &DynCommand,
+    lex: &mut Lexer<'a, S>,
+    ancestor: Option<&DynAncestor<'_>>,
+    static_parent: Option<&'static AncestorSpec>,
+    layout: &LayoutConfig,
+    depth: usize,
+) -> DynOutcome {
+    if depth >= 16 {
+        return DynOutcome::Help(render_help_string(cmd, ancestor, static_parent, false, layout));
+    }
+    let Some(next_raw) = lex.take_raw_arg() else {
+        return DynOutcome::Help(render_help_string(cmd, ancestor, static_parent, false, layout));
+    };
+    if bytes_eq(next_raw, b"--help") || bytes_eq(next_raw, b"-h") {
+        return DynOutcome::Help(render_help_string(
+            cmd,
+            ancestor,
+            static_parent,
+            bytes_eq(next_raw, b"-h"),
+            layout,
+        ));
+    }
+    let this_anc = DynAncestor {
+        name: cmd.name.as_str(),
+        args: cmd.args.as_slice(),
+        parent: ancestor,
+        static_parent,
+    };
+    for i in 0..cmd.subcommands.len() {
+        if cmd.subcommands[i].matches_name(next_raw) {
+            return resolve_dyn_help(
+                &cmd.subcommands[i],
+                lex,
+                Some(&this_anc),
+                static_parent,
+                layout,
+                depth + 1,
+            );
+        }
+    }
+    if let Some(loaded) = load_from_cmd_loaders(cmd, next_raw) {
+        return resolve_dyn_help(
+            &loaded,
+            lex,
+            Some(&this_anc),
+            static_parent,
+            layout,
+            depth + 1,
+        );
+    }
+    let hint = suggest_dyn_command(cmd, next_raw);
+    let usage = render_usage_string(cmd, ancestor, static_parent);
+    DynOutcome::Error(
+        DynError::new(ErrorKind::UnknownCommand, next_raw, "")
+            .with_suggestion(hint)
+            .with_usage(usage),
+    )
+}
+
+fn active_pos_caps(cmd: &DynCommand, pos_count: usize) -> (bool, bool) {
+    let mut cur_pos: usize = 0;
+    for i in 0..cmd.args.len() {
+        match &cmd.args[i].kind {
+            DynArgKind::Pos { variadic, last, .. } => {
+                if *last {
+                    continue;
+                }
+                if *variadic {
+                    if pos_count >= cur_pos {
+                        return (
+                            cmd.allow_negative_numbers || cmd.args[i].allow_negative_numbers,
+                            cmd.args[i].allow_hyphen_values,
+                        );
+                    }
+                } else {
+                    if pos_count == cur_pos {
+                        return (
+                            cmd.allow_negative_numbers || cmd.args[i].allow_negative_numbers,
+                            cmd.args[i].allow_hyphen_values,
+                        );
+                    }
+                    cur_pos = cur_pos.saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+    }
+    (false, false)
+}
+
+#[inline(never)]
+fn try_consume_pos<'a, S: ArgStream<'a> + Drop>(
+    cmd: &DynCommand,
+    sl: &mut [DynSlot],
+    pos_count: &mut usize,
+    val: &[u8],
+    after_dd: bool,
+    lex: &mut Lexer<'a, S>,
+) -> Result<bool, DynError> {
+    let n = if cmd.args.len() < sl.len() {
+        cmd.args.len()
+    } else {
+        sl.len()
+    };
+    if after_dd {
+        let mut has_last = false;
+        for i in 0..n {
+            match &cmd.args[i].kind {
+                DynArgKind::Pos {
+                    variadic,
+                    value_delimiter,
+                    last,
+                    choices,
+                    ignore_case,
+                    validator,
+                    ..
+                } => {
+                    if !*last {
+                        continue;
+                    }
+                    has_last = true;
+                    if *variadic {
+                        push_opt_values(
+                            &mut sl[i],
+                            true,
+                            *value_delimiter,
+                            choices.as_slice(),
+                            *ignore_case,
+                            *validator,
+                            cmd.args[i].id.as_bytes(),
+                            val,
+                            ValueSource::Cli,
+                        )?;
+                        return Ok(true);
+                    } else if !sl[i].seen {
+                        push_opt_values(
+                            &mut sl[i],
+                            false,
+                            None,
+                            choices.as_slice(),
+                            *ignore_case,
+                            *validator,
+                            cmd.args[i].id.as_bytes(),
+                            val,
+                            ValueSource::Cli,
+                        )?;
+                        return Ok(true);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if has_last {
+            return Ok(false);
+        }
+    }
+
+    let mut cur_pos: usize = 0;
+    for i in 0..n {
+        match &cmd.args[i].kind {
+            DynArgKind::Pos {
+                variadic,
+                value_delimiter,
+                last,
+                trailing,
+                choices,
+                ignore_case,
+                validator,
+                ..
+            } => {
+                if *last {
+                    continue;
+                }
+                if *variadic {
+                    if *pos_count >= cur_pos {
+                        push_opt_values(
+                            &mut sl[i],
+                            true,
+                            *value_delimiter,
+                            choices.as_slice(),
+                            *ignore_case,
+                            *validator,
+                            cmd.args[i].id.as_bytes(),
+                            val,
+                            ValueSource::Cli,
+                        )?;
+                        if *trailing || cmd.trailing_var_arg {
+                            lex.enter_raw();
+                        }
+                        return Ok(true);
+                    }
+                } else {
+                    if *pos_count == cur_pos {
+                        push_opt_values(
+                            &mut sl[i],
+                            false,
+                            None,
+                            choices.as_slice(),
+                            *ignore_case,
+                            *validator,
+                            cmd.args[i].id.as_bytes(),
+                            val,
+                            ValueSource::Cli,
+                        )?;
+                        *pos_count = (*pos_count).saturating_add(1);
+                        if *trailing {
+                            lex.enter_raw();
+                        }
+                        return Ok(true);
+                    }
+                    cur_pos = cur_pos.saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
+pub fn parse_dyn_into<'a, S: ArgStream<'a> + Drop, G: GlobalSink<'a>>(
+    cmd: &DynCommand,
+    lex: &mut Lexer<'a, S>,
+    parent_globals: &mut G,
+    ancestor: Option<&DynAncestor<'_>>,
+    static_parent: Option<&'static AncestorSpec>,
+    layout: &LayoutConfig,
+) -> Result<Matches, DynOutcome> {
+    let mut slots: Vec<DynSlot> = Vec::new();
+    for _ in 0..cmd.args.len() {
+        slots.push(DynSlot::new());
+    }
+    let mut pos_count: usize = 0;
+    let mut matched_sub: Option<(String, Box<Matches>)> = None;
+    let mut matched_ext: Option<(String, Vec<Vec<u8>>)> = None;
+    let mut matched_ext_raw: Option<(Vec<u8>, Vec<Vec<u8>>)> = None;
+
+    let with_err = |e: DynError| -> DynOutcome {
+        let u = render_usage_string(cmd, ancestor, static_parent);
+        DynOutcome::Error(e.with_usage(u))
+    };
+
+    loop {
+        let tok = match lex.next_token() {
+            Ok(Some(t)) => t,
+            Ok(None) => break,
+            Err(LexError::UnusedValue(v)) => {
+                return Err(with_err(DynError::new(ErrorKind::UnexpectedValue, v, "")));
+            }
+        };
+
+        match tok {
+            Token::Short(b) => {
+                let handled_local = match try_consume_from_args(
+                    cmd.args.as_slice(),
+                    slots.as_mut_slice(),
+                    false,
+                    cmd.args_override_self,
+                    cmd.allow_negative_numbers,
+                    Token::Short(b),
+                    lex,
+                ) {
+                    Ok(h) => h,
+                    Err(e) => return Err(with_err(e)),
+                };
+                if handled_local {
+                    continue;
+                }
+                match parent_globals.consume_global(Token::Short(b), lex) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) => return Err(with_err(core_err_to_dyn(e))),
+                }
+                if b == b'h' {
+                    if let Some(v) = lex.reject_attached() {
+                        return Err(with_err(DynError::new(ErrorKind::UnexpectedValue, v, "")));
+                    }
+                    return Err(DynOutcome::Help(render_help_string(
+                        cmd,
+                        ancestor,
+                        static_parent,
+                        true,
+                        layout,
+                    )));
+                }
+                if b == b'V' {
+                    if let Some(v) = &cmd.version {
+                        if let Some(att) = lex.reject_attached() {
+                            return Err(with_err(DynError::new(
+                                ErrorKind::UnexpectedValue,
+                                att,
+                                "",
+                            )));
+                        }
+                        return Err(DynOutcome::Version(cmd.name.clone(), v.clone()));
+                    }
+                }
+                let (allow_neg, allow_any) = active_pos_caps(cmd, pos_count);
+                if allow_any || allow_neg {
+                    if let Some(raw) = lex.recover_unmatched_short(allow_any) {
+                        match try_consume_pos(
+                            cmd,
+                            slots.as_mut_slice(),
+                            &mut pos_count,
+                            raw,
+                            false,
+                            lex,
+                        ) {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(e) => return Err(with_err(e)),
+                        }
+                    }
+                }
+                return Err(with_err(DynError::unknown_short(b)));
+            }
+            Token::Long(name) => {
+                let handled_local = match try_consume_from_args(
+                    cmd.args.as_slice(),
+                    slots.as_mut_slice(),
+                    false,
+                    cmd.args_override_self,
+                    cmd.allow_negative_numbers,
+                    Token::Long(name),
+                    lex,
+                ) {
+                    Ok(h) => h,
+                    Err(e) => return Err(with_err(e)),
+                };
+                if handled_local {
+                    continue;
+                }
+                match parent_globals.consume_global(Token::Long(name), lex) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) => return Err(with_err(core_err_to_dyn(e))),
+                }
+                if bytes_eq(name, b"help") {
+                    if let Some(v) = lex.reject_attached() {
+                        return Err(with_err(DynError::new(ErrorKind::UnexpectedValue, v, "")));
+                    }
+                    return Err(DynOutcome::Help(render_help_string(
+                        cmd,
+                        ancestor,
+                        static_parent,
+                        false,
+                        layout,
+                    )));
+                }
+                if bytes_eq(name, b"version") {
+                    if let Some(v) = &cmd.version {
+                        if let Some(att) = lex.reject_attached() {
+                            return Err(with_err(DynError::new(
+                                ErrorKind::UnexpectedValue,
+                                att,
+                                "",
+                            )));
+                        }
+                        return Err(DynOutcome::Version(cmd.name.clone(), v.clone()));
+                    }
+                }
+                let (_, allow_any) = active_pos_caps(cmd, pos_count);
+                if allow_any {
+                    if let Some(raw) = lex.recover_unmatched_long() {
+                        match try_consume_pos(
+                            cmd,
+                            slots.as_mut_slice(),
+                            &mut pos_count,
+                            raw,
+                            false,
+                            lex,
+                        ) {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(e) => return Err(with_err(e)),
+                        }
+                    }
+                }
+                let hint = suggest_dyn_flag(cmd, ancestor, static_parent, name);
+                return Err(with_err(DynError::new(ErrorKind::UnknownFlag, name, "").with_suggestion(
+                    hint,
+                )));
+            }
+            Token::Value(val) => {
+                let after_dd = lex.in_dash_dash();
+                let mut consumed = match try_consume_pos(
+                    cmd,
+                    slots.as_mut_slice(),
+                    &mut pos_count,
+                    val,
+                    after_dd,
+                    lex,
+                ) {
+                    Ok(c) => c,
+                    Err(e) => return Err(with_err(e)),
+                };
+
+                if !consumed && !after_dd {
+                    let this_anc = DynAncestor {
+                        name: cmd.name.as_str(),
+                        args: cmd.args.as_slice(),
+                        parent: ancestor,
+                        static_parent,
+                    };
+                    for i in 0..cmd.subcommands.len() {
+                        if cmd.subcommands[i].matches_name(val) {
+                            let mut local_err: Option<DynError> = None;
+                            let child_res = {
+                                let mut local_g = DynLocalGlobals {
+                                    args: cmd.args.as_slice(),
+                                    slots: slots.as_mut_slice(),
+                                    override_self: cmd.args_override_self,
+                                    allow_neg: cmd.allow_negative_numbers,
+                                    err: &mut local_err,
+                                };
+                                let mut chained = ChainedGlobals {
+                                    parent: parent_globals,
+                                    local: &mut local_g,
+                                };
+                                parse_dyn_into(
+                                    &cmd.subcommands[i],
+                                    lex,
+                                    &mut chained,
+                                    Some(&this_anc),
+                                    static_parent,
+                                    layout,
+                                )
+                            };
+                            if let Some(e) = local_err {
+                                return Err(with_err(e));
+                            }
+                            let parsed = child_res?;
+                            matched_sub = Some((cmd.subcommands[i].name.clone(), Box::new(parsed)));
+                            consumed = true;
+                            break;
+                        }
+                    }
+
+                    if !consumed {
+                        if let Some(loaded) = load_from_cmd_loaders(cmd, val) {
+                            let mut local_err: Option<DynError> = None;
+                            let child_res = {
+                                let mut local_g = DynLocalGlobals {
+                                    args: cmd.args.as_slice(),
+                                    slots: slots.as_mut_slice(),
+                                    override_self: cmd.args_override_self,
+                                    allow_neg: cmd.allow_negative_numbers,
+                                    err: &mut local_err,
+                                };
+                                let mut chained = ChainedGlobals {
+                                    parent: parent_globals,
+                                    local: &mut local_g,
+                                };
+                                parse_dyn_into(
+                                    &loaded,
+                                    lex,
+                                    &mut chained,
+                                    Some(&this_anc),
+                                    static_parent,
+                                    layout,
+                                )
+                            };
+                            if let Some(e) = local_err {
+                                return Err(with_err(e));
+                            }
+                            let parsed = child_res?;
+                            matched_sub = Some((loaded.name.clone(), Box::new(parsed)));
+                            consumed = true;
+                        }
+                    }
+
+                    if !consumed && cmd.has_subcommands() && bytes_eq(val, b"help") {
+                        return Err(resolve_dyn_help(cmd, lex, ancestor, static_parent, layout, 0));
+                    }
+
+                    if !consumed && cmd.allow_external_subcommands {
+                        let ext_name = match from_utf8(val) {
+                            Ok(s) => String::from(s),
+                            Err(_) => String::new(),
+                        };
+                        let mut rest_args: Vec<Vec<u8>> = Vec::new();
+                        while let Some(raw) = lex.take_raw_arg() {
+                            rest_args.push(raw.to_vec());
+                        }
+                        matched_ext_raw = Some((val.to_vec(), rest_args.clone()));
+                        matched_ext = Some((ext_name, rest_args));
+                        consumed = true;
+                    }
+                }
+
+                if !consumed {
+                    if !after_dd && cmd.has_subcommands() {
+                        let hint = suggest_dyn_command(cmd, val);
+                        return Err(with_err(DynError::new(
+                            ErrorKind::UnknownCommand,
+                            val,
+                            "",
+                        ).with_suggestion(hint)));
+                    }
+                    return Err(with_err(DynError::new(ErrorKind::UnexpectedPositional, val, "")));
+                }
+
+                if matched_sub.is_some() || matched_ext.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+
+    finalize_dyn_matches(
+        cmd,
+        slots.as_mut_slice(),
+        matched_sub,
+        matched_ext,
+        matched_ext_raw,
+        ancestor,
+        static_parent,
+    )
+}
+
+#[inline(never)]
+fn finalize_dyn_matches(
+    cmd: &DynCommand,
+    sl: &mut [DynSlot],
+    matched_sub: Option<(String, Box<Matches>)>,
+    matched_ext: Option<(String, Vec<Vec<u8>>)>,
+    matched_ext_raw: Option<(Vec<u8>, Vec<Vec<u8>>)>,
+    ancestor: Option<&DynAncestor<'_>>,
+    static_parent: Option<&'static AncestorSpec>,
+) -> Result<Matches, DynOutcome> {
+    let with_err = |e: DynError| -> DynOutcome {
+        let u = render_usage_string(cmd, ancestor, static_parent);
+        DynOutcome::Error(e.with_usage(u))
+    };
+
+    {
+        let n = if cmd.args.len() < sl.len() {
+            cmd.args.len()
+        } else {
+            sl.len()
+        };
+        for i in 0..n {
+            if sl[i].seen {
+                continue;
+            }
+            match &cmd.args[i].kind {
+                DynArgKind::Flag { env } => {
+                    if let Some(var) = env {
+                        if let Some(raw) = lookup_env(var.as_bytes()) {
+                            if raw.len() > 0 {
+                                match parse_env_toggle(raw) {
+                                    Some(b) => {
+                                        sl[i].flag = b;
+                                        if b {
+                                            sl[i].source = ValueSource::Env;
+                                            sl[i].seen = true;
+                                        }
+                                    }
+                                    None => {
+                                        return Err(with_err(DynError::new(
+                                            ErrorKind::InvalidValue,
+                                            var.as_bytes(),
+                                            "bool",
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                DynArgKind::Toggle { env, .. } => {
+                    if let Some(var) = env {
+                        if let Some(raw) = lookup_env(var.as_bytes()) {
+                            if raw.len() > 0 {
+                                match parse_env_toggle(raw) {
+                                    Some(b) => {
+                                        sl[i].toggle = Some(b);
+                                        sl[i].source = ValueSource::Env;
+                                        sl[i].seen = true;
+                                    }
+                                    None => {
+                                        return Err(with_err(DynError::new(
+                                            ErrorKind::InvalidValue,
+                                            var.as_bytes(),
+                                            "bool",
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                DynArgKind::Opt {
+                    env,
+                    multi,
+                    value_delimiter,
+                    min_values,
+                    max_values,
+                    choices,
+                    ignore_case,
+                    validator,
+                    ..
+                } => {
+                    if let Some(var) = env {
+                        if let Some(raw) = lookup_env(var.as_bytes()) {
+                            if !*multi || raw.len() > 0 {
+                                match push_opt_values(
+                                    &mut sl[i],
+                                    *multi,
+                                    *value_delimiter,
+                                    choices.as_slice(),
+                                    *ignore_case,
+                                    *validator,
+                                    var.as_bytes(),
+                                    raw,
+                                    ValueSource::Env,
+                                ) {
+                                    Ok(got) => {
+                                        if got < *min_values {
+                                            return Err(with_err(DynError::new(
+                                                ErrorKind::TooFewValues,
+                                                var.as_bytes(),
+                                                "",
+                                            )));
+                                        }
+                                        let max_lim = *max_values;
+                                        let has_explicit_cap = max_lim > 1
+                                            || (max_lim == 1 && value_delimiter.is_none());
+                                        if has_explicit_cap && got > max_lim {
+                                            return Err(with_err(DynError::new(
+                                                ErrorKind::TooManyValues,
+                                                var.as_bytes(),
+                                                "",
+                                            )));
+                                        }
+                                    }
+                                    Err(e) => return Err(with_err(e)),
+                                }
+                            }
+                        }
+                    }
+                }
+                DynArgKind::Pos {
+                    env,
+                    variadic,
+                    value_delimiter,
+                    choices,
+                    ignore_case,
+                    validator,
+                    ..
+                } => {
+                    if let Some(var) = env {
+                        if let Some(raw) = lookup_env(var.as_bytes()) {
+                            if !*variadic || raw.len() > 0 {
+                                if let Err(e) = push_opt_values(
+                                    &mut sl[i],
+                                    *variadic,
+                                    *value_delimiter,
+                                    choices.as_slice(),
+                                    *ignore_case,
+                                    *validator,
+                                    var.as_bytes(),
+                                    raw,
+                                    ValueSource::Env,
+                                ) {
+                                    return Err(with_err(e));
+                                }
+                            }
+                        }
+                    }
+                }
+                DynArgKind::Count => {}
+            }
+        }
+    }
+
+    for i in 0..cmd.rules.len() {
+        match &cmd.rules[i] {
+            DynRule::Conflict(a, b) => {
+                if seen_by_id(cmd.args.as_slice(), sl, a.as_str())
+                    && seen_by_id(cmd.args.as_slice(), sl, b.as_str())
+                {
+                    let mut detail = a.clone();
+                    detail.push_str(", ");
+                    detail.push_str(b.as_str());
+                    return Err(with_err(DynError::new(ErrorKind::Conflict, b"", detail.as_str())));
+                }
+            }
+            DynRule::Needs(a, b) => {
+                if seen_by_id(cmd.args.as_slice(), sl, a.as_str())
+                    && !seen_by_id(cmd.args.as_slice(), sl, b.as_str())
+                {
+                    let mut detail = a.clone();
+                    detail.push_str(" -> ");
+                    detail.push_str(b.as_str());
+                    return Err(with_err(DynError::new(ErrorKind::Needs, b"", detail.as_str())));
+                }
+            }
+            DynRule::OneOf(names) => {
+                let mut cnt: usize = 0;
+                for j in 0..names.len() {
+                    if seen_by_id(cmd.args.as_slice(), sl, names[j].as_str()) {
+                        cnt = cnt.saturating_add(1);
+                    }
+                }
+                if cnt != 1 {
+                    let detail = join_names(names.as_slice());
+                    return Err(with_err(DynError::new(ErrorKind::OneOf, b"", detail.as_str())));
+                }
+            }
+            DynRule::AnyOf(names) => {
+                let mut any = false;
+                for j in 0..names.len() {
+                    if seen_by_id(cmd.args.as_slice(), sl, names[j].as_str()) {
+                        any = true;
+                        break;
+                    }
+                }
+                if !any {
+                    let detail = join_names(names.as_slice());
+                    return Err(with_err(DynError::new(ErrorKind::AnyOf, b"", detail.as_str())));
+                }
+            }
+        }
+    }
+
+    if cmd.subcommand_required && matched_sub.is_none() && matched_ext.is_none() {
+        return Err(with_err(DynError::new(ErrorKind::MissingCommand, b"", "")));
+    }
+
+    let mut out = Matches::new(cmd.name.as_str());
+    let n = if cmd.args.len() < sl.len() {
+        cmd.args.len()
+    } else {
+        sl.len()
+    };
+    for i in 0..n {
+        let arg = &cmd.args[i];
+        let slot = &sl[i];
+        match &arg.kind {
+            DynArgKind::Flag { .. } => {
+                out.entries.insert(
+                    arg.id.clone(),
+                    MatchEntry {
+                        val: MatchedValue::Flag(slot.flag),
+                        source: slot.source,
+                        seen: slot.seen,
+                    },
+                );
+            }
+            DynArgKind::Count => {
+                out.entries.insert(
+                    arg.id.clone(),
+                    MatchEntry {
+                        val: MatchedValue::Count(slot.count),
+                        source: slot.source,
+                        seen: slot.seen,
+                    },
+                );
+            }
+            DynArgKind::Toggle { default_on, .. } => {
+                let (resolved, src) = match slot.toggle {
+                    Some(b) => (b, slot.source),
+                    None => (*default_on, ValueSource::Default),
+                };
+                out.entries.insert(
+                    arg.id.clone(),
+                    MatchEntry {
+                        val: MatchedValue::Toggle(resolved),
+                        source: src,
+                        seen: slot.seen,
+                    },
+                );
+            }
+            DynArgKind::Opt {
+                default_value,
+                required,
+                multi,
+                ..
+            } => {
+                if *multi {
+                    if *required && !slot.seen {
+                        return Err(with_err(DynError::new(
+                            ErrorKind::MissingRequired,
+                            arg.id.as_bytes(),
+                            "",
+                        )));
+                    }
+                    out.entries.insert(
+                        arg.id.clone(),
+                        MatchEntry {
+                            val: MatchedValue::Many(slot.many.clone()),
+                            source: slot.source,
+                            seen: slot.seen,
+                        },
+                    );
+                } else {
+                    match &slot.single {
+                        Some(v) => {
+                            out.entries.insert(
+                                arg.id.clone(),
+                                MatchEntry {
+                                    val: MatchedValue::Single(v.clone()),
+                                    source: slot.source,
+                                    seen: slot.seen,
+                                },
+                            );
+                        }
+                        None => {
+                            if slot.seen {
+                                out.entries.insert(
+                                    arg.id.clone(),
+                                    MatchEntry {
+                                        val: MatchedValue::Many(Vec::new()),
+                                        source: slot.source,
+                                        seen: true,
+                                    },
+                                );
+                            } else if let Some(def) = default_value {
+                                out.entries.insert(
+                                    arg.id.clone(),
+                                    MatchEntry {
+                                        val: MatchedValue::Single(def.as_bytes().to_vec()),
+                                        source: ValueSource::Default,
+                                        seen: false,
+                                    },
+                                );
+                            } else if *required {
+                                return Err(with_err(DynError::new(
+                                    ErrorKind::MissingRequired,
+                                    arg.id.as_bytes(),
+                                    "",
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+            DynArgKind::Pos {
+                required,
+                variadic,
+                ..
+            } => {
+                if *variadic {
+                    if *required && !slot.seen {
+                        return Err(with_err(DynError::new(
+                            ErrorKind::MissingRequired,
+                            arg.id.as_bytes(),
+                            "",
+                        )));
+                    }
+                    out.entries.insert(
+                        arg.id.clone(),
+                        MatchEntry {
+                            val: MatchedValue::Many(slot.many.clone()),
+                            source: slot.source,
+                            seen: slot.seen,
+                        },
+                    );
+                } else {
+                    match &slot.single {
+                        Some(v) => {
+                            out.entries.insert(
+                                arg.id.clone(),
+                                MatchEntry {
+                                    val: MatchedValue::Single(v.clone()),
+                                    source: slot.source,
+                                    seen: slot.seen,
+                                },
+                            );
+                        }
+                        None => {
+                            if *required {
+                                return Err(with_err(DynError::new(
+                                    ErrorKind::MissingRequired,
+                                    arg.id.as_bytes(),
+                                    "",
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out.subcommand = matched_sub;
+    out.external = matched_ext;
+    out.external_raw = matched_ext_raw;
+    Ok(out)
+}

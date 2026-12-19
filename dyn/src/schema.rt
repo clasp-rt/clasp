@@ -1,0 +1,421 @@
+pub type ArgValidator = fn(&[u8]) -> Result<(), &'static str>;
+
+#[derive(Clone, Drop)]
+pub enum DynArgKind {
+    Flag { env: Option<String> },
+    Count,
+    Toggle {
+        neg: String,
+        default_on: bool,
+        env: Option<String>,
+    },
+    Opt {
+        value_name: String,
+        default_value: Option<String>,
+        default_missing_value: Option<String>,
+        env: Option<String>,
+        required: bool,
+        multi: bool,
+        require_equals: bool,
+        value_delimiter: Option<u8>,
+        min_values: usize,
+        max_values: usize,
+        choices: Vec<String>,
+        ignore_case: bool,
+        validator: Option<ArgValidator>,
+    },
+    Pos {
+        value_name: String,
+        env: Option<String>,
+        required: bool,
+        variadic: bool,
+        value_delimiter: Option<u8>,
+        last: bool,
+        trailing: bool,
+        choices: Vec<String>,
+        ignore_case: bool,
+        validator: Option<ArgValidator>,
+    },
+}
+
+#[derive(Clone, Drop)]
+pub struct DynArg {
+    pub id: String,
+    pub short: Option<u8>,
+    pub short_aliases: Vec<u8>,
+    pub long: Option<String>,
+    pub aliases: Vec<String>,
+    pub hidden_aliases: Vec<String>,
+    pub kind: DynArgKind,
+    pub help: String,
+    pub heading: Option<String>,
+    pub global: bool,
+    pub hidden: bool,
+    pub allow_hyphen_values: bool,
+    pub allow_negative_numbers: bool,
+    pub overrides_self: bool,
+}
+
+impl DynArg {
+    fn base(id: &str, kind: DynArgKind) -> DynArg {
+        DynArg {
+            id: String::from(id),
+            short: None,
+            short_aliases: Vec::new(),
+            long: None,
+            aliases: Vec::new(),
+            hidden_aliases: Vec::new(),
+            kind,
+            help: String::new(),
+            heading: None,
+            global: false,
+            hidden: false,
+            allow_hyphen_values: false,
+            allow_negative_numbers: false,
+            overrides_self: false,
+        }
+    }
+
+    pub fn flag(id: &str) -> DynArg {
+        DynArg::base(id, DynArgKind::Flag { env: None })
+    }
+
+    pub fn count(id: &str) -> DynArg {
+        DynArg::base(id, DynArgKind::Count)
+    }
+
+    pub fn toggle(id: &str, pos_long: &str, neg_long: &str, default_on: bool) -> DynArg {
+        let mut arg = DynArg::base(
+            id,
+            DynArgKind::Toggle {
+                neg: String::from(neg_long),
+                default_on,
+                env: None,
+            },
+        );
+        arg.long = Some(String::from(pos_long));
+        arg
+    }
+
+    pub fn opt(id: &str) -> DynArg {
+        DynArg::base(
+            id,
+            DynArgKind::Opt {
+                value_name: String::from(id),
+                default_value: None,
+                default_missing_value: None,
+                env: None,
+                required: false,
+                multi: false,
+                require_equals: false,
+                value_delimiter: None,
+                min_values: 1,
+                max_values: 1,
+                choices: Vec::new(),
+                ignore_case: false,
+                validator: None,
+            },
+        )
+    }
+
+    pub fn opt_multi(id: &str) -> DynArg {
+        DynArg::base(
+            id,
+            DynArgKind::Opt {
+                value_name: String::from(id),
+                default_value: None,
+                default_missing_value: None,
+                env: None,
+                required: false,
+                multi: true,
+                require_equals: false,
+                value_delimiter: None,
+                min_values: 1,
+                max_values: 1,
+                choices: Vec::new(),
+                ignore_case: false,
+                validator: None,
+            },
+        )
+    }
+
+    pub fn pos(id: &str) -> DynArg {
+        DynArg::base(
+            id,
+            DynArgKind::Pos {
+                value_name: String::from(id),
+                env: None,
+                required: true,
+                variadic: false,
+                value_delimiter: None,
+                last: false,
+                trailing: false,
+                choices: Vec::new(),
+                ignore_case: false,
+                validator: None,
+            },
+        )
+    }
+
+    pub fn pos_variadic(id: &str) -> DynArg {
+        DynArg::base(
+            id,
+            DynArgKind::Pos {
+                value_name: String::from(id),
+                env: None,
+                required: false,
+                variadic: true,
+                value_delimiter: None,
+                last: false,
+                trailing: false,
+                choices: Vec::new(),
+                ignore_case: false,
+                validator: None,
+            },
+        )
+    }
+
+    pub fn short(mut self, ch: u8) -> DynArg {
+        self.short = Some(ch);
+        self
+    }
+
+    pub fn short_alias(mut self, ch: u8) -> DynArg {
+        self.short_aliases.push(ch);
+        self
+    }
+
+    pub fn long(mut self, name: &str) -> DynArg {
+        self.long = Some(String::from(name));
+        self
+    }
+
+    pub fn visible_alias(mut self, name: &str) -> DynArg {
+        self.aliases.push(String::from(name));
+        self
+    }
+
+    pub fn alias(mut self, name: &str) -> DynArg {
+        self.hidden_aliases.push(String::from(name));
+        self
+    }
+
+    pub fn help(mut self, text: &str) -> DynArg {
+        self.help = String::from(text);
+        self
+    }
+
+    pub fn heading(mut self, title: &str) -> DynArg {
+        self.heading = Some(String::from(title));
+        self
+    }
+
+    pub fn global(mut self, yes: bool) -> DynArg {
+        self.global = yes;
+        self
+    }
+
+    pub fn hidden(mut self, yes: bool) -> DynArg {
+        self.hidden = yes;
+        self
+    }
+
+    pub fn allow_hyphen_values(mut self, yes: bool) -> DynArg {
+        self.allow_hyphen_values = yes;
+        self
+    }
+
+    pub fn allow_negative_numbers(mut self, yes: bool) -> DynArg {
+        self.allow_negative_numbers = yes;
+        self
+    }
+
+    pub fn overrides_self(mut self, yes: bool) -> DynArg {
+        self.overrides_self = yes;
+        self
+    }
+
+    pub fn value_name(mut self, name: &str) -> DynArg {
+        match &mut self.kind {
+            DynArgKind::Opt { value_name, .. } => *value_name = String::from(name),
+            DynArgKind::Pos { value_name, .. } => *value_name = String::from(name),
+            _ => {}
+        }
+        self
+    }
+
+    pub fn default_value(mut self, val: &str) -> DynArg {
+        match &mut self.kind {
+            DynArgKind::Opt { default_value, .. } => *default_value = Some(String::from(val)),
+            _ => {}
+        }
+        self
+    }
+
+    pub fn default_missing_value(mut self, val: &str) -> DynArg {
+        match &mut self.kind {
+            DynArgKind::Opt {
+                default_missing_value,
+                ..
+            } => *default_missing_value = Some(String::from(val)),
+            _ => {}
+        }
+        self
+    }
+
+    pub fn require_equals(mut self, yes: bool) -> DynArg {
+        match &mut self.kind {
+            DynArgKind::Opt { require_equals, .. } => *require_equals = yes,
+            _ => {}
+        }
+        self
+    }
+
+    pub fn value_delimiter(mut self, delim: u8) -> DynArg {
+        match &mut self.kind {
+            DynArgKind::Opt {
+                value_delimiter,
+                multi,
+                ..
+            } => {
+                *value_delimiter = Some(delim);
+                *multi = true;
+            }
+            DynArgKind::Pos {
+                value_delimiter,
+                ..
+            } => {
+                *value_delimiter = Some(delim);
+            }
+            _ => {}
+        }
+        self
+    }
+
+    pub fn num_args(mut self, min: usize, max: usize) -> DynArg {
+        match &mut self.kind {
+            DynArgKind::Opt {
+                min_values,
+                max_values,
+                multi,
+                ..
+            } => {
+                *min_values = min;
+                *max_values = max;
+                if max == 0 || max > 1 {
+                    *multi = true;
+                }
+            }
+            _ => {}
+        }
+        self
+    }
+
+    pub fn num_args_exact(self, n: usize) -> DynArg {
+        self.num_args(n, n)
+    }
+
+    pub fn env(mut self, var: &str) -> DynArg {
+        match &mut self.kind {
+            DynArgKind::Flag { env } => *env = Some(String::from(var)),
+            DynArgKind::Toggle { env, .. } => *env = Some(String::from(var)),
+            DynArgKind::Opt { env, .. } => *env = Some(String::from(var)),
+            DynArgKind::Pos { env, .. } => *env = Some(String::from(var)),
+            _ => {}
+        }
+        self
+    }
+
+    pub fn required(mut self, yes: bool) -> DynArg {
+        match &mut self.kind {
+            DynArgKind::Opt { required, .. } => *required = yes,
+            DynArgKind::Pos { required, .. } => *required = yes,
+            _ => {}
+        }
+        self
+    }
+
+    pub fn last(mut self, yes: bool) -> DynArg {
+        match &mut self.kind {
+            DynArgKind::Pos { last, .. } => *last = yes,
+            _ => {}
+        }
+        self
+    }
+
+    pub fn trailing(mut self, yes: bool) -> DynArg {
+        match &mut self.kind {
+            DynArgKind::Pos { trailing, .. } => *trailing = yes,
+            _ => {}
+        }
+        self
+    }
+
+    pub fn choices(mut self, vals: &[&str]) -> DynArg {
+        let mut owned = Vec::new();
+        for i in 0..vals.len() {
+            owned.push(String::from(vals[i]));
+        }
+        match &mut self.kind {
+            DynArgKind::Opt { choices, .. } => *choices = owned,
+            DynArgKind::Pos { choices, .. } => *choices = owned,
+            _ => {}
+        }
+        self
+    }
+
+    pub fn ignore_case(mut self, yes: bool) -> DynArg {
+        match &mut self.kind {
+            DynArgKind::Opt { ignore_case, .. } => *ignore_case = yes,
+            DynArgKind::Pos { ignore_case, .. } => *ignore_case = yes,
+            _ => {}
+        }
+        self
+    }
+
+    pub fn validator(mut self, f: ArgValidator) -> DynArg
+    where
+        ArgValidator: Unconditional,
+    {
+        match &mut self.kind {
+            DynArgKind::Opt { validator, .. } => *validator = Some(f),
+            DynArgKind::Pos { validator, .. } => *validator = Some(f),
+            _ => {}
+        }
+        self
+    }
+}
+
+#[derive(Clone, Drop)]
+pub enum DynRule {
+    Conflict(String, String),
+    Needs(String, String),
+    OneOf(Vec<String>),
+    AnyOf(Vec<String>),
+}
+
+impl DynRule {
+    pub fn conflict(a: &str, b: &str) -> DynRule {
+        DynRule::Conflict(String::from(a), String::from(b))
+    }
+
+    pub fn needs(a: &str, b: &str) -> DynRule {
+        DynRule::Needs(String::from(a), String::from(b))
+    }
+
+    pub fn one_of(names: &[&str]) -> DynRule {
+        let mut out = Vec::new();
+        for i in 0..names.len() {
+            out.push(String::from(names[i]));
+        }
+        DynRule::OneOf(out)
+    }
+
+    pub fn any_of(names: &[&str]) -> DynRule {
+        let mut out = Vec::new();
+        for i in 0..names.len() {
+            out.push(String::from(names[i]));
+        }
+        DynRule::AnyOf(out)
+    }
+}

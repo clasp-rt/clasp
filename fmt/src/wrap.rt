@@ -1,0 +1,266 @@
+use clasp_core::ByteSink;
+use crate::ansi::{SgrState, char_width, decode_utf8_step, scan_escape};
+
+#[derive(Clone, Copy)]
+pub struct WrapConfig {
+    pub width: usize,
+    pub first_indent: usize,
+    pub hanging_indent: usize,
+}
+
+impl WrapConfig {
+    pub const fn new(width: usize, first_indent: usize, hanging_indent: usize) -> WrapConfig {
+        WrapConfig {
+            width,
+            first_indent,
+            hanging_indent,
+        }
+    }
+}
+
+fn write_pad<W: ByteSink>(n: usize, out: &mut W) {
+    let mut rem = n;
+    for _ in 0..128 {
+        if rem == 0 {
+            break;
+        }
+        if rem >= 8 {
+            out.write_bytes(b"        ");
+            rem -= 8;
+        } else {
+            out.write_byte(b' ');
+            rem -= 1;
+        }
+    }
+}
+
+fn slice_range(bytes: &[u8], start: usize, end: usize) -> &[u8] {
+    if start >= bytes.len() || end <= start || end > bytes.len() {
+        return b"";
+    }
+    let tail = bytes.split_at(start).1;
+    let count = end - start;
+    if count <= tail.len() {
+        tail.split_at(count).0
+    } else {
+        tail
+    }
+}
+
+fn emit_word_tracking_sgr<W: ByteSink>(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    sgr: &mut SgrState,
+    out: &mut W,
+) {
+    let mut p = start;
+    let limit = if end <= bytes.len() { end } else { bytes.len() };
+    for _ in 0..limit {
+        if p >= limit {
+            break;
+        }
+        if bytes[p] == 0x1b {
+            let esc_end = scan_escape(bytes, p);
+            let clamped = if esc_end <= limit && esc_end > p {
+                esc_end
+            } else {
+                p + 1
+            };
+            let seq = slice_range(bytes, p, clamped);
+            out.write_bytes(seq);
+            sgr.observe(seq);
+            p = clamped;
+        } else {
+            let mut run = p;
+            for j in p..limit {
+                if bytes[j] == 0x1b {
+                    break;
+                }
+                run = j + 1;
+            }
+            if run > p {
+                out.write_bytes(slice_range(bytes, p, run));
+                p = run;
+            } else {
+                p += 1;
+            }
+        }
+    }
+}
+
+pub fn write_wrapped<W: ByteSink>(text: &str, cfg: WrapConfig, out: &mut W) -> usize {
+    write_wrapped_from_col(text, cfg, 0, false, out)
+}
+
+#[inline(never)]
+pub fn write_wrapped_from_col<W: ByteSink>(
+    text: &str,
+    cfg: WrapConfig,
+    initial_col: usize,
+    already_indented: bool,
+    out: &mut W,
+) -> usize {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let width = if cfg.width == 0 { 80 } else { cfg.width };
+    let mut sgr = SgrState::new();
+    let mut pos: usize = 0;
+    let mut col: usize = initial_col;
+    let mut first_line = true;
+    let mut at_line_start = !already_indented;
+    let mut line_has_word = false;
+    let mut pending_space = false;
+
+    for _ in 0..(len + 1) {
+        if pos >= len {
+            break;
+        }
+        if bytes[pos] == b'\r' {
+            pos += 1;
+            continue;
+        }
+        if bytes[pos] == b'\n' {
+            sgr.write_reset(out);
+            out.write_byte(b'\n');
+            col = 0;
+            first_line = false;
+            at_line_start = true;
+            line_has_word = false;
+            pending_space = false;
+            pos += 1;
+            continue;
+        }
+        if bytes[pos] == b' ' || bytes[pos] == b'\t' {
+            for _ in 0..len {
+                if pos >= len || (bytes[pos] != b' ' && bytes[pos] != b'\t') {
+                    break;
+                }
+                pos += 1;
+            }
+            if line_has_word {
+                pending_space = true;
+            }
+            continue;
+        }
+
+        let word_start = pos;
+        let mut word_end = pos;
+        let mut word_w: usize = 0;
+        for _ in 0..len {
+            if word_end >= len {
+                break;
+            }
+            let b = bytes[word_end];
+            if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                break;
+            }
+            if b == 0x1b {
+                let esc_end = scan_escape(bytes, word_end);
+                if esc_end > word_end {
+                    word_end = esc_end;
+                } else {
+                    word_end += 1;
+                }
+                continue;
+            }
+            let (cp, step) = decode_utf8_step(bytes, word_end);
+            if step == 0 {
+                break;
+            }
+            word_w = word_w.saturating_add(char_width(cp));
+            word_end = word_end.saturating_add(step);
+        }
+
+        if at_line_start {
+            let ind = if first_line {
+                cfg.first_indent
+            } else {
+                cfg.hanging_indent
+            };
+            write_pad(ind, out);
+            sgr.write_restore(out);
+            col = ind;
+            at_line_start = false;
+            pending_space = false;
+        }
+
+        let space_w: usize = if pending_space { 1 } else { 0 };
+        let avail_hanging = width.saturating_sub(cfg.hanging_indent);
+
+        if col.saturating_add(space_w).saturating_add(word_w) <= width {
+            if pending_space {
+                out.write_byte(b' ');
+                col = col.saturating_add(1);
+            }
+            emit_word_tracking_sgr(bytes, word_start, word_end, &mut sgr, out);
+            col = col.saturating_add(word_w);
+        } else if word_w <= avail_hanging && (pending_space || col > cfg.hanging_indent) {
+            sgr.write_reset(out);
+            out.write_byte(b'\n');
+            write_pad(cfg.hanging_indent, out);
+            sgr.write_restore(out);
+            emit_word_tracking_sgr(bytes, word_start, word_end, &mut sgr, out);
+            col = cfg.hanging_indent.saturating_add(word_w);
+            first_line = false;
+        } else {
+            if pending_space {
+                if col.saturating_add(1) < width {
+                    out.write_byte(b' ');
+                    col = col.saturating_add(1);
+                } else {
+                    sgr.write_reset(out);
+                    out.write_byte(b'\n');
+                    write_pad(cfg.hanging_indent, out);
+                    sgr.write_restore(out);
+                    col = cfg.hanging_indent;
+                    first_line = false;
+                }
+            }
+            let mut p = word_start;
+            for _ in 0..len {
+                if p >= word_end || p >= len {
+                    break;
+                }
+                if bytes[p] == 0x1b {
+                    let esc_end = scan_escape(bytes, p);
+                    let clamped = if esc_end <= word_end && esc_end > p {
+                        esc_end
+                    } else {
+                        p + 1
+                    };
+                    let seq = slice_range(bytes, p, clamped);
+                    out.write_bytes(seq);
+                    sgr.observe(seq);
+                    p = clamped;
+                    continue;
+                }
+                let (cp, step) = decode_utf8_step(bytes, p);
+                if step == 0 {
+                    break;
+                }
+                let cw = char_width(cp);
+                if col > cfg.hanging_indent && col.saturating_add(cw) > width {
+                    sgr.write_reset(out);
+                    out.write_byte(b'\n');
+                    write_pad(cfg.hanging_indent, out);
+                    sgr.write_restore(out);
+                    col = cfg.hanging_indent;
+                    first_line = false;
+                }
+                let next_p = p.saturating_add(step);
+                let clamped = if next_p <= word_end { next_p } else { word_end };
+                out.write_bytes(slice_range(bytes, p, clamped));
+                col = col.saturating_add(cw);
+                p = clamped;
+            }
+        }
+
+        line_has_word = true;
+        pending_space = false;
+        pos = word_end;
+    }
+
+    sgr.write_reset(out);
+    col
+}

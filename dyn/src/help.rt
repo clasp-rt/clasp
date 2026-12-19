@@ -1,0 +1,1175 @@
+use clasp_core::{AncestorSpec, ArgKind, ByteSink, Spec, bytes_eq};
+use clasp_fmt::{
+    ColumnMeasure, LayoutConfig, MeasureSink, Theme, WrapConfig, clean_default_display,
+    write_row_with_meta, write_spaces, write_wrapped, write_wrapped_from_col,
+};
+use crate::command::DynCommand;
+use crate::schema::{DynArg, DynArgKind};
+
+#[derive(Clone, Copy)]
+pub struct DynAncestor<'a> {
+    pub name: &'a str,
+    pub args: &'a [DynArg],
+    pub parent: Option<&'a DynAncestor<'a>>,
+    pub static_parent: Option<&'static AncestorSpec>,
+}
+
+fn dyn_args_have_short(args: &[DynArg], ch: u8, globals_only: bool) -> bool {
+    for i in 0..args.len() {
+        if globals_only && !args[i].global {
+            continue;
+        }
+        if args[i].short == Some(ch) {
+            return true;
+        }
+        for j in 0..args[i].short_aliases.len() {
+            if args[i].short_aliases[j] == ch {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn static_specs_have_short(specs: &[Spec], ch: u8) -> bool {
+    for i in 0..specs.len() {
+        if specs[i].short_byte() == Some(ch) {
+            return true;
+        }
+    }
+    false
+}
+
+fn dyn_args_shadow_key(
+    args: &[DynArg],
+    globals_only: bool,
+    long_key: Option<&[u8]>,
+    short_key: Option<u8>,
+) -> bool {
+    for i in 0..args.len() {
+        if globals_only && !args[i].global {
+            continue;
+        }
+        if let Some(lk) = long_key {
+            if let Some(lg) = &args[i].long {
+                if bytes_eq(lg.as_bytes(), lk) {
+                    return true;
+                }
+            }
+        } else if let Some(sk) = short_key {
+            if args[i].short == Some(sk) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn static_specs_shadow_key(specs: &[Spec], long_key: Option<&[u8]>, short_key: Option<u8>) -> bool {
+    for i in 0..specs.len() {
+        if let Some(lk) = long_key {
+            if let Some(lg) = specs[i].long {
+                if bytes_eq(lg.as_bytes(), lk) {
+                    return true;
+                }
+            }
+        } else if let Some(sk) = short_key {
+            if specs[i].short_byte() == Some(sk) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_dyn_global_shadowed_at(
+    cmd: &DynCommand,
+    ancestor: Option<&DynAncestor<'_>>,
+    depth: usize,
+    cand: &DynArg,
+) -> bool {
+    let long_key = match &cand.long {
+        Some(lg) => Some(lg.as_bytes()),
+        None => None,
+    };
+    let short_key = cand.short;
+    if dyn_args_shadow_key(cmd.args.as_slice(), false, long_key, short_key) {
+        return true;
+    }
+    let mut cur = ancestor;
+    for d in 0..16 {
+        if d >= depth {
+            break;
+        }
+        let Some(node) = cur else {
+            break;
+        };
+        if dyn_args_shadow_key(node.args, true, long_key, short_key) {
+            return true;
+        }
+        cur = node.parent;
+    }
+    false
+}
+
+fn is_static_global_shadowed_at(
+    cmd: &DynCommand,
+    ancestor: Option<&DynAncestor<'_>>,
+    static_parent: Option<&'static AncestorSpec>,
+    st_depth: usize,
+    cand: &Spec,
+) -> bool {
+    let long_key = match cand.long {
+        Some(lg) => Some(lg.as_bytes()),
+        None => None,
+    };
+    let short_key = cand.short_byte();
+    if dyn_args_shadow_key(cmd.args.as_slice(), false, long_key, short_key) {
+        return true;
+    }
+    let mut cur = ancestor;
+    let mut st = static_parent;
+    for _ in 0..16 {
+        let Some(node) = cur else {
+            break;
+        };
+        if dyn_args_shadow_key(node.args, true, long_key, short_key) {
+            return true;
+        }
+        if st.is_none() {
+            st = node.static_parent;
+        }
+        cur = node.parent;
+    }
+    for d in 0..16 {
+        if d >= st_depth {
+            break;
+        }
+        let Some(node) = st else {
+            break;
+        };
+        if static_specs_shadow_key(node.globals, long_key, short_key) {
+            return true;
+        }
+        st = node.parent;
+    }
+    false
+}
+
+pub fn has_short_in_dyn_chain(
+    cmd: &DynCommand,
+    ancestor: Option<&DynAncestor<'_>>,
+    static_parent: Option<&'static AncestorSpec>,
+    ch: u8,
+) -> bool {
+    if dyn_args_have_short(cmd.args.as_slice(), ch, false) {
+        return true;
+    }
+    let mut cur = ancestor;
+    let mut st = static_parent;
+    for _ in 0..16 {
+        let Some(node) = cur else {
+            break;
+        };
+        if dyn_args_have_short(node.args, ch, true) {
+            return true;
+        }
+        if st.is_none() {
+            st = node.static_parent;
+        }
+        cur = node.parent;
+    }
+    for _ in 0..16 {
+        let Some(node) = st else {
+            break;
+        };
+        if static_specs_have_short(node.globals, ch) {
+            return true;
+        }
+        st = node.parent;
+    }
+    false
+}
+
+fn write_heading<W: ByteSink>(title: &str, theme: &Theme, out: &mut W) {
+    out.write_str(theme.header);
+    out.write_str(title);
+    if !title.as_bytes().ends_with(b":") {
+        out.write_byte(b':');
+    }
+    out.write_str(theme.reset);
+    out.write_byte(b'\n');
+}
+
+fn write_chain<W: ByteSink>(
+    cmd: &DynCommand,
+    ancestor: Option<&DynAncestor<'_>>,
+    static_parent: Option<&'static AncestorSpec>,
+    out: &mut W,
+) {
+    let mut names: Vec<&str> = Vec::new();
+    let mut cur = ancestor;
+    let mut st = static_parent;
+    for _ in 0..16 {
+        let Some(node) = cur else {
+            break;
+        };
+        names.push(node.name);
+        if st.is_none() {
+            st = node.static_parent;
+        }
+        cur = node.parent;
+    }
+    for _ in 0..16 {
+        let Some(node) = st else {
+            break;
+        };
+        names.push(node.name);
+        st = node.parent;
+    }
+    let n = names.len();
+    for i in 0..n {
+        if i < n {
+            let idx = n - 1 - i;
+            out.write_str(names[idx]);
+            out.write_byte(b' ');
+        }
+    }
+    out.write_str(cmd.name.as_str());
+}
+
+pub fn write_dyn_usage_line<W: ByteSink>(
+    cmd: &DynCommand,
+    ancestor: Option<&DynAncestor<'_>>,
+    static_parent: Option<&'static AncestorSpec>,
+    theme: &Theme,
+    out: &mut W,
+) {
+    out.write_str(theme.flag);
+    write_chain(cmd, ancestor, static_parent, out);
+    out.write_str(theme.reset);
+    out.write_str(" ");
+    out.write_str(theme.placeholder);
+    out.write_str("[OPTIONS]");
+    out.write_str(theme.reset);
+    for i in 0..cmd.args.len() {
+        if cmd.args[i].hidden {
+            continue;
+        }
+        match &cmd.args[i].kind {
+            DynArgKind::Pos { last, .. } => {
+                if !*last {
+                    out.write_byte(b' ');
+                    write_dyn_arg_left(&cmd.args[i], theme, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for i in 0..cmd.args.len() {
+        if cmd.args[i].hidden {
+            continue;
+        }
+        match &cmd.args[i].kind {
+            DynArgKind::Pos {
+                value_name,
+                required,
+                variadic,
+                last,
+                ..
+            } => {
+                if *last {
+                    out.write_str(" ");
+                    out.write_str(theme.placeholder);
+                    if *required {
+                        out.write_str("-- <");
+                        out.write_str(value_name.as_str());
+                        if *variadic {
+                            out.write_str("...");
+                        }
+                        out.write_byte(b'>');
+                    } else {
+                        out.write_str("[-- <");
+                        out.write_str(value_name.as_str());
+                        if *variadic {
+                            out.write_str("...");
+                        }
+                        out.write_str(">]");
+                    }
+                    out.write_str(theme.reset);
+                }
+            }
+            _ => {}
+        }
+    }
+    let summaries = cmd.collect_summaries();
+    if summaries.len() > 0 || cmd.allow_external_subcommands {
+        out.write_str(" ");
+        out.write_str(theme.placeholder);
+        if cmd.subcommand_required {
+            out.write_str("<COMMAND>");
+        } else {
+            out.write_str("[COMMAND]");
+        }
+        out.write_str(theme.reset);
+    }
+}
+
+fn write_dyn_arg_left<W: ByteSink>(arg: &DynArg, theme: &Theme, out: &mut W) {
+    match &arg.kind {
+        DynArgKind::Pos {
+            value_name,
+            required,
+            variadic,
+            ..
+        } => {
+            out.write_str(theme.placeholder);
+            if *required {
+                out.write_byte(b'<');
+                out.write_str(value_name.as_str());
+                if *variadic {
+                    out.write_str("...");
+                }
+                out.write_byte(b'>');
+            } else {
+                out.write_byte(b'[');
+                out.write_str(value_name.as_str());
+                if *variadic {
+                    out.write_str("...");
+                }
+                out.write_byte(b']');
+            }
+            out.write_str(theme.reset);
+        }
+        DynArgKind::Flag { .. } => {
+            out.write_str(theme.flag);
+            if let Some(sh) = arg.short {
+                out.write_byte(b'-');
+                out.write_byte(sh);
+                if arg.long.is_some() {
+                    out.write_str(", ");
+                }
+            }
+            if let Some(lg) = &arg.long {
+                out.write_str("--");
+                out.write_str(lg.as_str());
+            }
+            out.write_str(theme.reset);
+        }
+        DynArgKind::Count => {
+            out.write_str(theme.flag);
+            if let Some(sh) = arg.short {
+                out.write_byte(b'-');
+                out.write_byte(sh);
+                if arg.long.is_some() {
+                    out.write_str(", ");
+                }
+            }
+            if let Some(lg) = &arg.long {
+                out.write_str("--");
+                out.write_str(lg.as_str());
+            }
+            out.write_str("...");
+            out.write_str(theme.reset);
+        }
+        DynArgKind::Toggle { neg, .. } => {
+            out.write_str(theme.flag);
+            if let Some(sh) = arg.short {
+                out.write_byte(b'-');
+                out.write_byte(sh);
+                out.write_str(", ");
+            }
+            if let Some(lg) = &arg.long {
+                out.write_str("--");
+                out.write_str(lg.as_str());
+                out.write_str(" / --");
+                out.write_str(neg.as_str());
+            } else {
+                out.write_str("--");
+                out.write_str(neg.as_str());
+            }
+            out.write_str(theme.reset);
+        }
+        DynArgKind::Opt {
+            value_name,
+            multi,
+            default_missing_value,
+            require_equals,
+            ..
+        } => {
+            out.write_str(theme.flag);
+            if let Some(sh) = arg.short {
+                out.write_byte(b'-');
+                out.write_byte(sh);
+                if arg.long.is_some() {
+                    out.write_str(", ");
+                }
+            }
+            if let Some(lg) = &arg.long {
+                out.write_str("--");
+                out.write_str(lg.as_str());
+            }
+            out.write_str(theme.reset);
+            out.write_str(theme.placeholder);
+            if default_missing_value.is_some() {
+                if *require_equals {
+                    out.write_str("[=<");
+                    out.write_str(value_name.as_str());
+                    out.write_str(">]");
+                } else {
+                    out.write_str(" [<");
+                    out.write_str(value_name.as_str());
+                    out.write_str(">]");
+                }
+            } else if *require_equals {
+                out.write_str("=<");
+                out.write_str(value_name.as_str());
+                out.write_byte(b'>');
+            } else {
+                out.write_str(" <");
+                out.write_str(value_name.as_str());
+                out.write_byte(b'>');
+            }
+            if *multi {
+                out.write_str("...");
+            }
+            out.write_str(theme.reset);
+        }
+    }
+}
+
+fn measure_dyn_arg_left(arg: &DynArg) -> usize {
+    let mut m = MeasureSink::new();
+    write_dyn_arg_left(arg, &Theme::PLAIN, &mut m);
+    m.cols()
+}
+
+fn push_string_list(out: &mut String, prefix: &str, items: &[String], need_sp: &mut bool) {
+    if items.len() == 0 {
+        return;
+    }
+    if *need_sp {
+        out.push(' ');
+    }
+    out.push_str(prefix);
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(items[i].as_str());
+    }
+    out.push(']');
+    *need_sp = true;
+}
+
+fn build_dyn_meta_text(arg: &DynArg, short_mode: bool, theme: &Theme) -> String {
+    let mut inner = String::new();
+    let mut need_sp = false;
+    match &arg.kind {
+        DynArgKind::Flag { env } => {
+            if let Some(var) = env {
+                inner.push_str("[env: ");
+                inner.push_str(var.as_str());
+                inner.push(']');
+                need_sp = true;
+            }
+        }
+        DynArgKind::Toggle {
+            default_on,
+            env,
+            ..
+        } => {
+            if *default_on {
+                inner.push_str("[default: true]");
+            } else {
+                inner.push_str("[default: false]");
+            }
+            need_sp = true;
+            if let Some(var) = env {
+                inner.push_str(" [env: ");
+                inner.push_str(var.as_str());
+                inner.push(']');
+            }
+        }
+        DynArgKind::Opt {
+            default_value,
+            env,
+            choices,
+            ..
+        } => {
+            if let Some(def) = default_value {
+                inner.push_str("[default: ");
+                inner.push_str(def.as_str());
+                inner.push(']');
+                need_sp = true;
+            }
+            if let Some(var) = env {
+                if need_sp {
+                    inner.push(' ');
+                }
+                inner.push_str("[env: ");
+                inner.push_str(var.as_str());
+                inner.push(']');
+                need_sp = true;
+            }
+            if !short_mode {
+                push_string_list(
+                    &mut inner,
+                    "[possible values: ",
+                    choices.as_slice(),
+                    &mut need_sp,
+                );
+            }
+        }
+        DynArgKind::Pos { env, choices, .. } => {
+            if let Some(var) = env {
+                inner.push_str("[env: ");
+                inner.push_str(var.as_str());
+                inner.push(']');
+                need_sp = true;
+            }
+            if !short_mode {
+                push_string_list(
+                    &mut inner,
+                    "[possible values: ",
+                    choices.as_slice(),
+                    &mut need_sp,
+                );
+            }
+        }
+        _ => {}
+    }
+    if !short_mode {
+        push_string_list(
+            &mut inner,
+            "[aliases: ",
+            arg.aliases.as_slice(),
+            &mut need_sp,
+        );
+    }
+    if inner.as_bytes().len() == 0 {
+        return inner;
+    }
+    let mut out = String::new();
+    out.push_str(theme.meta);
+    out.push_str(inner.as_str());
+    out.push_str(theme.reset);
+    out
+}
+
+fn write_dyn_arg_row<W: ByteSink>(
+    arg: &DynArg,
+    short_mode: bool,
+    col_width: usize,
+    cfg: &LayoutConfig,
+    out: &mut W,
+) {
+    let left_w = measure_dyn_arg_left(arg);
+    let meta = build_dyn_meta_text(arg, short_mode, &cfg.theme);
+    let has_help = arg.help.as_bytes().len() > 0;
+    let has_meta = meta.as_bytes().len() > 0;
+    write_spaces(cfg.indent, out);
+    write_dyn_arg_left(arg, &cfg.theme, out);
+    if !has_help && !has_meta {
+        out.write_byte(b'\n');
+        return;
+    }
+
+    let mut combined = String::new();
+    if has_help {
+        combined.push_str(arg.help.as_str());
+    }
+    if has_meta {
+        if has_help {
+            combined.push(' ');
+        }
+        combined.push_str(meta.as_str());
+    }
+
+    if !cfg.is_two_col() {
+        out.write_byte(b'\n');
+        let stacked_ind = cfg.indent.saturating_add(4);
+        write_wrapped(
+            combined.as_str(),
+            WrapConfig::new(cfg.width, stacked_ind, stacked_ind),
+            out,
+        );
+        out.write_byte(b'\n');
+        return;
+    }
+
+    let right_col = cfg.indent.saturating_add(col_width);
+    if left_w.saturating_add(cfg.gutter) <= col_width {
+        let pad = col_width - left_w;
+        write_spaces(pad, out);
+        write_wrapped_from_col(
+            combined.as_str(),
+            WrapConfig::new(cfg.width, right_col, right_col),
+            right_col,
+            true,
+            out,
+        );
+    } else {
+        out.write_byte(b'\n');
+        write_wrapped(
+            combined.as_str(),
+            WrapConfig::new(cfg.width, right_col, right_col),
+            out,
+        );
+    }
+    out.write_byte(b'\n');
+}
+
+fn write_static_spec_left<W: ByteSink>(s: &Spec, theme: &Theme, out: &mut W) {
+    match s.kind {
+        ArgKind::Flag { .. } => {
+            out.write_str(theme.flag);
+            if let Some(sh) = s.short {
+                out.write_byte(b'-');
+                out.write_str(sh);
+                if s.long.is_some() {
+                    out.write_str(", ");
+                }
+            }
+            if let Some(lg) = s.long {
+                out.write_str("--");
+                out.write_str(lg);
+            }
+            out.write_str(theme.reset);
+        }
+        ArgKind::Count => {
+            out.write_str(theme.flag);
+            if let Some(sh) = s.short {
+                out.write_byte(b'-');
+                out.write_str(sh);
+                if s.long.is_some() {
+                    out.write_str(", ");
+                }
+            }
+            if let Some(lg) = s.long {
+                out.write_str("--");
+                out.write_str(lg);
+            }
+            out.write_str("...");
+            out.write_str(theme.reset);
+        }
+        ArgKind::Toggle { neg, .. } => {
+            out.write_str(theme.flag);
+            if let Some(sh) = s.short {
+                out.write_byte(b'-');
+                out.write_str(sh);
+                out.write_str(", ");
+            }
+            if let Some(lg) = s.long {
+                out.write_str("--");
+                out.write_str(lg);
+                out.write_str(" / --");
+                out.write_str(neg);
+            } else {
+                out.write_str("--");
+                out.write_str(neg);
+            }
+            out.write_str(theme.reset);
+        }
+        ArgKind::Opt {
+            value_name,
+            multi,
+            default_missing,
+            require_equals,
+            ..
+        } => {
+            out.write_str(theme.flag);
+            if let Some(sh) = s.short {
+                out.write_byte(b'-');
+                out.write_str(sh);
+                if s.long.is_some() {
+                    out.write_str(", ");
+                }
+            }
+            if let Some(lg) = s.long {
+                out.write_str("--");
+                out.write_str(lg);
+            }
+            out.write_str(theme.reset);
+            out.write_str(theme.placeholder);
+            if default_missing.is_some() {
+                if require_equals {
+                    out.write_str("[=<");
+                    out.write_str(value_name);
+                    out.write_str(">]");
+                } else {
+                    out.write_str(" [<");
+                    out.write_str(value_name);
+                    out.write_str(">]");
+                }
+            } else if require_equals {
+                out.write_str("=<");
+                out.write_str(value_name);
+                out.write_byte(b'>');
+            } else {
+                out.write_str(" <");
+                out.write_str(value_name);
+                out.write_byte(b'>');
+            }
+            if multi {
+                out.write_str("...");
+            }
+            out.write_str(theme.reset);
+        }
+        ArgKind::Pos { .. } => {}
+    }
+}
+
+fn measure_static_spec_left(s: &Spec) -> usize {
+    let mut m = MeasureSink::new();
+    write_static_spec_left(s, &Theme::PLAIN, &mut m);
+    m.cols()
+}
+
+fn build_static_spec_meta(s: &Spec, short_mode: bool, theme: &Theme) -> String {
+    let mut inner = String::new();
+    let mut need_sp = false;
+    match s.kind {
+        ArgKind::Flag { env } => {
+            if let Some(var) = env {
+                inner.push_str("[env: ");
+                inner.push_str(var);
+                inner.push(']');
+                need_sp = true;
+            }
+        }
+        ArgKind::Toggle {
+            default_on,
+            env,
+            ..
+        } => {
+            if default_on {
+                inner.push_str("[default: true]");
+            } else {
+                inner.push_str("[default: false]");
+            }
+            need_sp = true;
+            if let Some(var) = env {
+                inner.push_str(" [env: ");
+                inner.push_str(var);
+                inner.push(']');
+            }
+        }
+        ArgKind::Opt {
+            default_text,
+            env,
+            possible_values,
+            ..
+        } => {
+            if let Some(def) = default_text {
+                let clean = clean_default_display(def, possible_values);
+                if let Ok(cs) = core::str::from_utf8(clean) {
+                    inner.push_str("[default: ");
+                    inner.push_str(cs);
+                    inner.push(']');
+                    need_sp = true;
+                }
+            }
+            if let Some(var) = env {
+                if need_sp {
+                    inner.push(' ');
+                }
+                inner.push_str("[env: ");
+                inner.push_str(var);
+                inner.push(']');
+                need_sp = true;
+            }
+            if !short_mode && possible_values.len() > 0 {
+                if need_sp {
+                    inner.push(' ');
+                }
+                inner.push_str("[possible values: ");
+                for i in 0..possible_values.len() {
+                    if i > 0 {
+                        inner.push_str(", ");
+                    }
+                    inner.push_str(possible_values[i]);
+                }
+                inner.push(']');
+                need_sp = true;
+            }
+        }
+        _ => {}
+    }
+    if !short_mode && s.aliases.len() > 0 {
+        if need_sp {
+            inner.push(' ');
+        }
+        inner.push_str("[aliases: ");
+        for i in 0..s.aliases.len() {
+            if i > 0 {
+                inner.push_str(", ");
+            }
+            inner.push_str(s.aliases[i]);
+        }
+        inner.push(']');
+    }
+    if inner.as_bytes().len() == 0 {
+        return inner;
+    }
+    let mut out = String::new();
+    out.push_str(theme.meta);
+    out.push_str(inner.as_str());
+    out.push_str(theme.reset);
+    out
+}
+
+fn write_static_spec_row<W: ByteSink>(
+    s: &Spec,
+    short_mode: bool,
+    col_width: usize,
+    cfg: &LayoutConfig,
+    out: &mut W,
+) {
+    let left_w = measure_static_spec_left(s);
+    let meta = build_static_spec_meta(s, short_mode, &cfg.theme);
+    let has_help = s.help.len() > 0;
+    let has_meta = meta.as_bytes().len() > 0;
+    write_spaces(cfg.indent, out);
+    write_static_spec_left(s, &cfg.theme, out);
+    if !has_help && !has_meta {
+        out.write_byte(b'\n');
+        return;
+    }
+    let mut combined = String::new();
+    if has_help {
+        combined.push_str(s.help);
+    }
+    if has_meta {
+        if has_help {
+            combined.push(' ');
+        }
+        combined.push_str(meta.as_str());
+    }
+    if !cfg.is_two_col() {
+        out.write_byte(b'\n');
+        let stacked_ind = cfg.indent.saturating_add(4);
+        write_wrapped(
+            combined.as_str(),
+            WrapConfig::new(cfg.width, stacked_ind, stacked_ind),
+            out,
+        );
+        out.write_byte(b'\n');
+        return;
+    }
+    let right_col = cfg.indent.saturating_add(col_width);
+    if left_w.saturating_add(cfg.gutter) <= col_width {
+        let pad = col_width - left_w;
+        write_spaces(pad, out);
+        write_wrapped_from_col(
+            combined.as_str(),
+            WrapConfig::new(cfg.width, right_col, right_col),
+            right_col,
+            true,
+            out,
+        );
+    } else {
+        out.write_byte(b'\n');
+        write_wrapped(
+            combined.as_str(),
+            WrapConfig::new(cfg.width, right_col, right_col),
+            out,
+        );
+    }
+    out.write_byte(b'\n');
+}
+
+fn is_pos(arg: &DynArg) -> bool {
+    match arg.kind {
+        DynArgKind::Pos { .. } => true,
+        _ => false,
+    }
+}
+
+fn has_heading_seen(headings: &[&str], target: &str) -> bool {
+    for i in 0..headings.len() {
+        if bytes_eq(headings[i].as_bytes(), target.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn write_dyn_help<W: ByteSink>(
+    cmd: &DynCommand,
+    ancestor: Option<&DynAncestor<'_>>,
+    static_parent: Option<&'static AncestorSpec>,
+    cfg: &LayoutConfig,
+    out: &mut W,
+) {
+    write_dyn_help_mode(cmd, ancestor, static_parent, false, cfg, out);
+}
+
+pub fn write_dyn_help_mode<W: ByteSink>(
+    cmd: &DynCommand,
+    ancestor: Option<&DynAncestor<'_>>,
+    static_parent: Option<&'static AncestorSpec>,
+    short_mode: bool,
+    cfg: &LayoutConfig,
+    out: &mut W,
+) {
+    let about_text = if short_mode {
+        cmd.about.as_str()
+    } else {
+        match &cmd.long_about {
+            Some(long) => long.as_str(),
+            None => cmd.about.as_str(),
+        }
+    };
+    if about_text.as_bytes().len() > 0 {
+        write_wrapped(about_text, WrapConfig::new(cfg.width, 0, 0), out);
+        out.write_str("\n\n");
+    }
+
+    write_heading("USAGE:", &cfg.theme, out);
+    write_spaces(cfg.indent, out);
+    write_dyn_usage_line(cmd, ancestor, static_parent, &cfg.theme, out);
+    out.write_byte(b'\n');
+
+    let mut has_pos = false;
+    let mut pos_meas = ColumnMeasure::new(cfg);
+    for i in 0..cmd.args.len() {
+        if !cmd.args[i].hidden && is_pos(&cmd.args[i]) && cmd.args[i].heading.is_none() {
+            has_pos = true;
+            pos_meas.observe_width(measure_dyn_arg_left(&cmd.args[i]));
+        }
+    }
+    if has_pos {
+        out.write_byte(b'\n');
+        write_heading("ARGS:", &cfg.theme, out);
+        let col_w = pos_meas.finish();
+        for i in 0..cmd.args.len() {
+            if !cmd.args[i].hidden && is_pos(&cmd.args[i]) && cmd.args[i].heading.is_none() {
+                write_dyn_arg_row(&cmd.args[i], short_mode, col_w, cfg, out);
+            }
+        }
+    }
+
+    let help_label = if has_short_in_dyn_chain(cmd, ancestor, static_parent, b'h') {
+        "--help"
+    } else {
+        "-h, --help"
+    };
+    let ver_label = if has_short_in_dyn_chain(cmd, ancestor, static_parent, b'V') {
+        "--version"
+    } else {
+        "-V, --version"
+    };
+
+    out.write_byte(b'\n');
+    write_heading("OPTIONS:", &cfg.theme, out);
+    let mut opt_meas = ColumnMeasure::new(cfg);
+    for i in 0..cmd.args.len() {
+        if !cmd.args[i].hidden && !is_pos(&cmd.args[i]) && cmd.args[i].heading.is_none() {
+            opt_meas.observe_width(measure_dyn_arg_left(&cmd.args[i]));
+        }
+    }
+    opt_meas.observe(help_label);
+    if cmd.version.is_some() {
+        opt_meas.observe(ver_label);
+    }
+    let opt_col_w = opt_meas.finish();
+    for i in 0..cmd.args.len() {
+        if !cmd.args[i].hidden && !is_pos(&cmd.args[i]) && cmd.args[i].heading.is_none() {
+            write_dyn_arg_row(&cmd.args[i], short_mode, opt_col_w, cfg, out);
+        }
+    }
+    {
+        let mut m = MeasureSink::new();
+        m.write_str(help_label);
+        write_spaces(cfg.indent, out);
+        out.write_str(cfg.theme.flag);
+        out.write_str(help_label);
+        out.write_str(cfg.theme.reset);
+        write_row_with_meta(m.cols(), "Print help", opt_col_w, cfg, out);
+    }
+    if cmd.version.is_some() {
+        let mut m = MeasureSink::new();
+        m.write_str(ver_label);
+        write_spaces(cfg.indent, out);
+        out.write_str(cfg.theme.flag);
+        out.write_str(ver_label);
+        out.write_str(cfg.theme.reset);
+        write_row_with_meta(m.cols(), "Print version", opt_col_w, cfg, out);
+    }
+
+    let mut headings: Vec<&str> = Vec::new();
+    for i in 0..cmd.args.len() {
+        if !cmd.args[i].hidden {
+            if let Some(h) = &cmd.args[i].heading {
+                if !has_heading_seen(headings.as_slice(), h.as_str()) {
+                    headings.push(h.as_str());
+                }
+            }
+        }
+    }
+    for hi in 0..headings.len() {
+        let heading = headings[hi];
+        out.write_byte(b'\n');
+        write_heading(heading, &cfg.theme, out);
+        let mut h_meas = ColumnMeasure::new(cfg);
+        for i in 0..cmd.args.len() {
+            if !cmd.args[i].hidden {
+                if let Some(h) = &cmd.args[i].heading {
+                    if bytes_eq(h.as_bytes(), heading.as_bytes()) {
+                        h_meas.observe_width(measure_dyn_arg_left(&cmd.args[i]));
+                    }
+                }
+            }
+        }
+        let col_w = h_meas.finish();
+        for i in 0..cmd.args.len() {
+            if !cmd.args[i].hidden {
+                if let Some(h) = &cmd.args[i].heading {
+                    if bytes_eq(h.as_bytes(), heading.as_bytes()) {
+                        write_dyn_arg_row(&cmd.args[i], short_mode, col_w, cfg, out);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut has_global = false;
+    let mut g_meas = ColumnMeasure::new(cfg);
+    {
+        let mut cur = ancestor;
+        let mut st = static_parent;
+        for depth in 0..16 {
+            let Some(node) = cur else {
+                break;
+            };
+            for i in 0..node.args.len() {
+                if node.args[i].global && !node.args[i].hidden {
+                    if !is_dyn_global_shadowed_at(cmd, ancestor, depth, &node.args[i]) {
+                        has_global = true;
+                        g_meas.observe_width(measure_dyn_arg_left(&node.args[i]));
+                    }
+                }
+            }
+            if st.is_none() {
+                st = node.static_parent;
+            }
+            cur = node.parent;
+        }
+        for st_depth in 0..16 {
+            let Some(node) = st else {
+                break;
+            };
+            for i in 0..node.globals.len() {
+                if node.globals[i].hidden {
+                    continue;
+                }
+                if !is_static_global_shadowed_at(
+                    cmd,
+                    ancestor,
+                    static_parent,
+                    st_depth,
+                    &node.globals[i],
+                ) {
+                    has_global = true;
+                    g_meas.observe_width(measure_static_spec_left(&node.globals[i]));
+                }
+            }
+            st = node.parent;
+        }
+    }
+    if has_global {
+        out.write_byte(b'\n');
+        write_heading("GLOBAL OPTIONS:", &cfg.theme, out);
+        let g_col_w = g_meas.finish();
+        let mut cur = ancestor;
+        let mut st = static_parent;
+        for depth in 0..16 {
+            let Some(node) = cur else {
+                break;
+            };
+            for i in 0..node.args.len() {
+                if node.args[i].global && !node.args[i].hidden {
+                    if !is_dyn_global_shadowed_at(cmd, ancestor, depth, &node.args[i]) {
+                        write_dyn_arg_row(&node.args[i], short_mode, g_col_w, cfg, out);
+                    }
+                }
+            }
+            if st.is_none() {
+                st = node.static_parent;
+            }
+            cur = node.parent;
+        }
+        for st_depth in 0..16 {
+            let Some(node) = st else {
+                break;
+            };
+            for i in 0..node.globals.len() {
+                if node.globals[i].hidden {
+                    continue;
+                }
+                if !is_static_global_shadowed_at(
+                    cmd,
+                    ancestor,
+                    static_parent,
+                    st_depth,
+                    &node.globals[i],
+                ) {
+                    write_static_spec_row(&node.globals[i], short_mode, g_col_w, cfg, out);
+                }
+            }
+            st = node.parent;
+        }
+    }
+
+    let summaries = cmd.collect_summaries();
+    if summaries.len() > 0 {
+        out.write_byte(b'\n');
+        let heading = match &cmd.subcommand_heading {
+            Some(h) => h.as_str(),
+            None => "COMMANDS:",
+        };
+        write_heading(heading, &cfg.theme, out);
+        let mut c_meas = ColumnMeasure::new(cfg);
+        for i in 0..summaries.len() {
+            c_meas.observe(summaries[i].name.as_str());
+        }
+        let c_col_w = c_meas.finish();
+        for i in 0..summaries.len() {
+            let name = summaries[i].name.as_str();
+            let mut m = MeasureSink::new();
+            m.write_str(name);
+            write_spaces(cfg.indent, out);
+            out.write_str(cfg.theme.flag);
+            out.write_str(name);
+            out.write_str(cfg.theme.reset);
+            let mut desc = summaries[i].about.clone();
+            if !short_mode && summaries[i].aliases.len() > 0 {
+                if desc.as_bytes().len() > 0 {
+                    desc.push(' ');
+                }
+                desc.push_str(cfg.theme.meta);
+                desc.push_str("[aliases: ");
+                for j in 0..summaries[i].aliases.len() {
+                    if j > 0 {
+                        desc.push_str(", ");
+                    }
+                    desc.push_str(summaries[i].aliases[j].as_str());
+                }
+                desc.push(']');
+                desc.push_str(cfg.theme.reset);
+            }
+            write_row_with_meta(m.cols(), desc.as_str(), c_col_w, cfg, out);
+        }
+    }
+
+    if !short_mode {
+        if let Some(after) = &cmd.after_help {
+            if after.as_bytes().len() > 0 {
+                out.write_byte(b'\n');
+                write_wrapped(after.as_str(), WrapConfig::new(cfg.width, 0, 0), out);
+                out.write_byte(b'\n');
+            }
+        }
+    }
+}

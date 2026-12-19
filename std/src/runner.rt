@@ -1,0 +1,76 @@
+use clasp_core::{ArgStream, Error, Lexer, Outcome, SubcommandFallback, write_version};
+use clasp_fmt::{ColorChoice, write_styled_error, write_styled_help_mode};
+use crate::owned::{VecSink, write_stderr, write_stdout};
+use crate::term::auto_layout;
+use std::process::exit;
+
+pub trait Clasp: Drop {
+    fn try_parse_env() -> Result<Self, Outcome<'static>>;
+    fn try_parse_slice<'a>(args: &'a [&'a [u8]]) -> Result<Self, Outcome<'a>>;
+    fn try_parse_with<'a, S: ArgStream<'a> + Drop, F: SubcommandFallback<'a>>(
+        lex: &mut Lexer<'a, S>,
+        fallback: &mut F,
+    ) -> Result<Self, Outcome<'a>>;
+
+    #[unconfined]
+    final fn parse() -> Self {
+        finish(Self::try_parse_env())
+    }
+}
+
+#[unconfined]
+pub fn parse<C: Clasp>() -> C {
+    finish(C::try_parse_env())
+}
+
+#[unconfined]
+pub fn finish<T: Drop>(res: Result<T, Outcome<'_>>) -> T {
+    finish_with_color(res, |_| None, ColorChoice::Auto)
+}
+
+#[unconfined]
+pub fn finish_with_hint<T: Drop, F: Fn(&Error<'_>) -> Option<&'static str> + Unconditional + Drop>(
+    res: Result<T, Outcome<'_>>,
+    hint: F,
+) -> T {
+    finish_with_color(res, hint, ColorChoice::Auto)
+}
+
+#[unconfined]
+pub fn finish_with_color<T: Drop, F: Fn(&Error<'_>) -> Option<&'static str> + Unconditional + Drop>(
+    res: Result<T, Outcome<'_>>,
+    hint: F,
+    color: ColorChoice,
+) -> T {
+    match res {
+        Ok(val) => val,
+        Err(Outcome::Help(spec)) => {
+            let layout = auto_layout(1, color);
+            let mut out = VecSink::new();
+            write_styled_help_mode(spec, false, &layout, &mut out);
+            write_stdout(out.as_bytes());
+            exit(0)
+        }
+        Err(Outcome::ShortHelp(spec)) => {
+            let layout = auto_layout(1, color);
+            let mut out = VecSink::new();
+            write_styled_help_mode(spec, true, &layout, &mut out);
+            write_stdout(out.as_bytes());
+            exit(0)
+        }
+        Err(Outcome::Version(name, ver)) => {
+            let mut out = VecSink::new();
+            write_version(name, ver, &mut out);
+            write_stdout(out.as_bytes());
+            exit(0)
+        }
+        Err(Outcome::Error(err)) => {
+            let layout = auto_layout(2, color);
+            let mut out = VecSink::new();
+            write_styled_error(&err, hint(&err), &layout, &mut out);
+            write_stderr(out.as_bytes());
+            exit(2)
+        }
+        Err(Outcome::Handled) => exit(0),
+    }
+}

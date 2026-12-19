@@ -1,0 +1,75 @@
+use clasp_core::{bytes_eq, parse_bytes};
+use clasp_fmt::{ColorChoice, LayoutConfig};
+use std::env;
+use std::io::{self, IsTerminal};
+use std::os::linux;
+
+const TIOCGWINSZ: u32 = 0x5413;
+
+#[unconfined]
+pub fn terminal_width(fd: u32) -> usize {
+    if let Some(raw) = env::var_bytes(b"COLUMNS") {
+        if let Some(cols) = parse_bytes::<usize>(raw) {
+            if cols >= 20 && cols <= 4096 {
+                return cols;
+            }
+        }
+    }
+    if fd <= 0x7fff_ffff {
+        let mut buf: [u8; 8] = [0; 8];
+        if linux::ioctl_tiocgwinsz(fd, TIOCGWINSZ, &mut buf) == 0 {
+            let cols = (buf[2] as usize) | ((buf[3] as usize) << 8);
+            if cols >= 20 && cols <= 4096 {
+                return cols;
+            }
+        }
+    }
+    80
+}
+
+#[unconfined]
+pub fn should_color(fd: u32, choice: ColorChoice) -> bool {
+    match choice {
+        ColorChoice::Always => true,
+        ColorChoice::Never => false,
+        ColorChoice::Auto => {
+            if let Some(raw) = env::var_bytes(b"CLICOLOR_FORCE") {
+                if raw.len() > 0 && !bytes_eq(raw, b"0") {
+                    return true;
+                }
+            }
+            if let Some(raw) = env::var_bytes(b"NO_COLOR") {
+                if raw.len() > 0 {
+                    return false;
+                }
+            }
+            if let Some(raw) = env::var_bytes(b"CLICOLOR") {
+                if bytes_eq(raw, b"0") {
+                    return false;
+                }
+            }
+            if let Some(raw) = env::var_bytes(b"TERM") {
+                if bytes_eq(raw, b"dumb") {
+                    return false;
+                }
+            }
+            if fd == 1 {
+                io::stdout().is_terminal()
+            } else if fd == 2 {
+                io::stderr().is_terminal()
+            } else {
+                false
+            }
+        }
+    }
+}
+
+#[unconfined]
+pub fn auto_layout(fd: u32, choice: ColorChoice) -> LayoutConfig {
+    let w = terminal_width(fd);
+    if should_color(fd, choice) {
+        LayoutConfig::ansi(w)
+    } else {
+        LayoutConfig::plain(w)
+    }
+}

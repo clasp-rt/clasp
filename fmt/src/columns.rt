@@ -1,0 +1,203 @@
+use clasp_core::ByteSink;
+use crate::ansi::visible_width;
+use crate::wrap::{WrapConfig, write_wrapped, write_wrapped_from_col};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ColorChoice {
+    Auto,
+    Always,
+    Never,
+}
+
+#[derive(Clone, Copy)]
+pub struct Theme {
+    pub header: &'static str,
+    pub flag: &'static str,
+    pub placeholder: &'static str,
+    pub meta: &'static str,
+    pub error: &'static str,
+    pub tip: &'static str,
+    pub reset: &'static str,
+}
+
+impl Theme {
+    pub const PLAIN: Theme = Theme {
+        header: "",
+        flag: "",
+        placeholder: "",
+        meta: "",
+        error: "",
+        tip: "",
+        reset: "",
+    };
+
+    pub const DEFAULT_ANSI: Theme = Theme {
+        header: "\x1b[1;4m",
+        flag: "\x1b[1;36m",
+        placeholder: "\x1b[36m",
+        meta: "\x1b[2m",
+        error: "\x1b[1;31m",
+        tip: "\x1b[1;32m",
+        reset: "\x1b[0m",
+    };
+
+    pub fn is_styled(&self) -> bool {
+        self.reset.len() > 0
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct LayoutConfig {
+    pub width: usize,
+    pub min_two_col_width: usize,
+    pub max_left_col: usize,
+    pub gutter: usize,
+    pub indent: usize,
+    pub theme: Theme,
+}
+
+impl LayoutConfig {
+    pub const fn plain(width: usize) -> LayoutConfig {
+        let cap = if width > 80 { 36 } else { 30 };
+        LayoutConfig {
+            width,
+            min_two_col_width: 50,
+            max_left_col: cap,
+            gutter: 2,
+            indent: 2,
+            theme: Theme::PLAIN,
+        }
+    }
+
+    pub const fn ansi(width: usize) -> LayoutConfig {
+        let cap = if width > 80 { 36 } else { 30 };
+        LayoutConfig {
+            width,
+            min_two_col_width: 50,
+            max_left_col: cap,
+            gutter: 2,
+            indent: 2,
+            theme: Theme::DEFAULT_ANSI,
+        }
+    }
+
+    pub fn is_two_col(&self) -> bool {
+        self.width >= self.min_two_col_width
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ColumnMeasure {
+    max_seen: usize,
+    max_left_col: usize,
+    gutter: usize,
+}
+
+impl ColumnMeasure {
+    pub const fn new(cfg: &LayoutConfig) -> ColumnMeasure {
+        ColumnMeasure {
+            max_seen: 0,
+            max_left_col: cfg.max_left_col,
+            gutter: cfg.gutter,
+        }
+    }
+
+    pub fn observe_width(&mut self, width: usize) {
+        if width <= self.max_left_col && width > self.max_seen {
+            self.max_seen = width;
+        }
+    }
+
+    pub fn observe(&mut self, left: &str) {
+        self.observe_width(visible_width(left));
+    }
+
+    pub fn finish(&self) -> usize {
+        self.max_seen.saturating_add(self.gutter)
+    }
+}
+
+pub fn write_spaces<W: ByteSink>(n: usize, out: &mut W) {
+    let mut rem = n;
+    for _ in 0..128 {
+        if rem == 0 {
+            break;
+        }
+        if rem >= 8 {
+            out.write_bytes(b"        ");
+            rem -= 8;
+        } else {
+            out.write_byte(b' ');
+            rem -= 1;
+        }
+    }
+}
+
+pub fn write_row<W: ByteSink>(
+    left: &str,
+    right: &str,
+    col_width: usize,
+    cfg: &LayoutConfig,
+    out: &mut W,
+) {
+    write_spaces(cfg.indent, out);
+    out.write_str(left);
+    if right.len() == 0 {
+        out.write_byte(b'\n');
+        return;
+    }
+    let left_w = visible_width(left);
+    write_row_tail(left_w, right, col_width, cfg, out);
+}
+
+pub fn write_row_with_meta<W: ByteSink>(
+    left_w: usize,
+    right: &str,
+    col_width: usize,
+    cfg: &LayoutConfig,
+    out: &mut W,
+) {
+    if right.len() == 0 {
+        out.write_byte(b'\n');
+        return;
+    }
+    write_row_tail(left_w, right, col_width, cfg, out);
+}
+
+fn write_row_tail<W: ByteSink>(
+    left_w: usize,
+    right: &str,
+    col_width: usize,
+    cfg: &LayoutConfig,
+    out: &mut W,
+) {
+    if !cfg.is_two_col() {
+        out.write_byte(b'\n');
+        let stacked_ind = cfg.indent.saturating_add(4);
+        write_wrapped(
+            right,
+            WrapConfig::new(cfg.width, stacked_ind, stacked_ind),
+            out,
+        );
+        out.write_byte(b'\n');
+        return;
+    }
+
+    let right_col = cfg.indent.saturating_add(col_width);
+    if left_w.saturating_add(cfg.gutter) <= col_width {
+        let pad = col_width - left_w;
+        write_spaces(pad, out);
+        write_wrapped_from_col(
+            right,
+            WrapConfig::new(cfg.width, right_col, right_col),
+            right_col,
+            true,
+            out,
+        );
+        out.write_byte(b'\n');
+    } else {
+        out.write_byte(b'\n');
+        write_wrapped(right, WrapConfig::new(cfg.width, right_col, right_col), out);
+        out.write_byte(b'\n');
+    }
+}

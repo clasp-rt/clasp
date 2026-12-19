@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "rzip",
+    const_eval = True,
+    o3 = True,
+    deps = [
+        "//complete:clasp_complete",
+        "//std:clasp",
+        "//suggest:clasp_suggest",
+        "@rattle//library/std",
+    ],
+)

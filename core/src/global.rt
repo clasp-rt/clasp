@@ -1,0 +1,78 @@
+use crate::error::Error;
+use crate::lex::{Lexer, Token};
+use crate::stream::ArgStream;
+
+pub trait GlobalSink<'a> {
+    fn consume_global<S: ArgStream<'a> + Drop>(
+        &mut self,
+        tok: Token<'a>,
+        lex: &mut Lexer<'a, S>,
+    ) -> Result<bool, Error<'a>>;
+}
+
+#[derive(Clone, Copy)]
+pub struct NoGlobals;
+
+impl<'a> GlobalSink<'a> for NoGlobals {
+    fn consume_global<S: ArgStream<'a> + Drop>(
+        &mut self,
+        _tok: Token<'a>,
+        _lex: &mut Lexer<'a, S>,
+    ) -> Result<bool, Error<'a>> {
+        Ok(false)
+    }
+}
+
+#[derive_where(Drop)]
+pub struct ChainedGlobals<'p, 'g, P, G> {
+    pub parent: &'p mut P,
+    pub local: &'g mut G,
+}
+
+impl<'a, 'p, 'g, P: GlobalSink<'a>, G: GlobalSink<'a>> GlobalSink<'a> for ChainedGlobals<
+    'p,
+    'g,
+    P,
+    G,
+> {
+    fn consume_global<S: ArgStream<'a> + Drop>(
+        &mut self,
+        tok: Token<'a>,
+        lex: &mut Lexer<'a, S>,
+    ) -> Result<bool, Error<'a>> {
+        if self.local.consume_global(tok, lex)? {
+            return Ok(true);
+        }
+        self.parent.consume_global(tok, lex)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FallbackAction {
+    NotMatched,
+    Matched,
+    ShortCircuit,
+}
+
+pub trait SubcommandFallback<'a> {
+    fn dispatch_subcommand<S: ArgStream<'a> + Drop, G: GlobalSink<'a>>(
+        &mut self,
+        name: &'a [u8],
+        lex: &mut Lexer<'a, S>,
+        parent_globals: &mut G,
+    ) -> Result<FallbackAction, Error<'a>>;
+}
+
+#[derive(Clone, Copy)]
+pub struct NoFallback;
+
+impl<'a> SubcommandFallback<'a> for NoFallback {
+    fn dispatch_subcommand<S: ArgStream<'a> + Drop, G: GlobalSink<'a>>(
+        &mut self,
+        _name: &'a [u8],
+        _lex: &mut Lexer<'a, S>,
+        _parent_globals: &mut G,
+    ) -> Result<FallbackAction, Error<'a>> {
+        Ok(FallbackAction::NotMatched)
+    }
+}

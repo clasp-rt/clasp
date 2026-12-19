@@ -1,0 +1,771 @@
+#![targets("x86_64-linux")]
+#![total]
+
+use clasp_core::{AncestorSpec, AppSpec, ArgKind, ByteSink, FromBytes, Spec, bytes_eq};
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Shell {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+impl<'a> FromBytes<'a> for Shell {
+    fn from_bytes(raw: &'a [u8]) -> Option<Shell> {
+        if bytes_eq(raw, b"bash") {
+            return Some(Shell::Bash);
+        }
+        if bytes_eq(raw, b"zsh") {
+            return Some(Shell::Zsh);
+        }
+        if bytes_eq(raw, b"fish") {
+            return Some(Shell::Fish);
+        }
+        None
+    }
+
+    fn possible_values() -> &'static [&'static str] {
+        &["bash", "zsh", "fish"]
+    }
+}
+
+#[inline(never)]
+pub fn write_shell_ident<W: ByteSink>(text: &str, out: &mut W) {
+    let b = text.as_bytes();
+    for i in 0..b.len() {
+        let ch = b[i];
+        if (ch >= b'a' && ch <= b'z')
+            || (ch >= b'A' && ch <= b'Z')
+            || (ch >= b'0' && ch <= b'9')
+            || ch == b'_'
+        {
+            out.write_byte(ch);
+        } else {
+            out.write_byte(b'_');
+        }
+    }
+}
+
+#[inline(never)]
+pub fn write_fish_escaped<W: ByteSink>(text: &str, out: &mut W) {
+    let b = text.as_bytes();
+    for i in 0..b.len() {
+        let ch = b[i];
+        if ch == b'\'' || ch == b'\\' {
+            out.write_byte(b'\\');
+            out.write_byte(ch);
+        } else if ch == b'\n' || ch == b'\r' {
+            out.write_byte(b' ');
+        } else {
+            out.write_byte(ch);
+        }
+    }
+}
+
+#[inline(never)]
+pub fn write_zsh_escaped<W: ByteSink>(text: &str, out: &mut W) {
+    let b = text.as_bytes();
+    for i in 0..b.len() {
+        let ch = b[i];
+        if ch == b'\'' {
+            out.write_str("'\\''");
+        } else if ch == b'[' || ch == b']' || ch == b':' || ch == b'\\' {
+            out.write_byte(b'\\');
+            out.write_byte(ch);
+        } else if ch == b'\n' || ch == b'\r' {
+            out.write_byte(b' ');
+        } else {
+            out.write_byte(ch);
+        }
+    }
+}
+
+#[inline(never)]
+fn write_bash_value_flags<W: ByteSink>(specs: &[Spec], first: &mut bool, out: &mut W) {
+    for i in 0..specs.len() {
+        let s = &specs[i];
+        match s.kind {
+            ArgKind::Opt {
+                require_equals,
+                default_missing,
+                ..
+            } => {
+                if require_equals || default_missing.is_some() {
+                    continue;
+                }
+                if let Some(sh) = s.short {
+                    if !*first {
+                        out.write_byte(b'|');
+                    }
+                    *first = false;
+                    out.write_byte(b'-');
+                    out.write_str(sh);
+                }
+                if let Some(lg) = s.long {
+                    if !*first {
+                        out.write_byte(b'|');
+                    }
+                    *first = false;
+                    out.write_str("--");
+                    out.write_str(lg);
+                }
+                let aliases = s.aliases;
+                for j in 0..aliases.len() {
+                    if !*first {
+                        out.write_byte(b'|');
+                    }
+                    *first = false;
+                    out.write_str("--");
+                    out.write_str(aliases[j]);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[inline(never)]
+fn write_bash_flags<W: ByteSink>(specs: &[Spec], out: &mut W) {
+    for i in 0..specs.len() {
+        let s = &specs[i];
+        if s.hidden {
+            continue;
+        }
+        match s.kind {
+            ArgKind::Pos { .. } => {}
+            ArgKind::Toggle { neg, .. } => {
+                if let Some(sh) = s.short {
+                    out.write_str(" -");
+                    out.write_str(sh);
+                }
+                if let Some(lg) = s.long {
+                    out.write_str(" --");
+                    out.write_str(lg);
+                }
+                out.write_str(" --");
+                out.write_str(neg);
+                let aliases = s.aliases;
+                for j in 0..aliases.len() {
+                    out.write_str(" --");
+                    out.write_str(aliases[j]);
+                }
+            }
+            _ => {
+                if let Some(sh) = s.short {
+                    out.write_str(" -");
+                    out.write_str(sh);
+                }
+                if let Some(lg) = s.long {
+                    out.write_str(" --");
+                    out.write_str(lg);
+                }
+                let aliases = s.aliases;
+                for j in 0..aliases.len() {
+                    out.write_str(" --");
+                    out.write_str(aliases[j]);
+                }
+            }
+        }
+    }
+}
+
+fn write_bash_ancestors<W: ByteSink>(spec: &'static AppSpec, out: &mut W) {
+    let mut cur: Option<&'static AncestorSpec> = spec.parent;
+    for _ in 0..16 {
+        let Some(node) = cur else {
+            break;
+        };
+        write_bash_flags(node.globals, out);
+        cur = node.parent;
+    }
+}
+
+fn write_bash<W: ByteSink>(root: &'static AppSpec, out: &mut W) {
+    out.write_str("_");
+    write_shell_ident(root.name, out);
+    out.write_str("_completions() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n  local cmd=\"");
+    out.write_str(root.name);
+    out.write_str(
+        "\"\n  local i\n  for ((i=1; i<COMP_CWORD; i++)); do\n    case \"${COMP_WORDS[i]}\" in\n",
+    );
+
+    let mut first_val_flag = true;
+    {
+        let mut vstack: [Option<&'static AppSpec>; 32] = [None; 32];
+        let mut vtop: usize = 1;
+        vstack[0] = Some(root);
+        let mut any_val = false;
+        for _ in 0..64 {
+            if vtop == 0 {
+                break;
+            }
+            vtop -= 1;
+            if vtop >= 32 {
+                break;
+            }
+            let Some(node) = vstack[vtop] else {
+                continue;
+            };
+            for k in 0..node.args.len() {
+                match node.args[k].kind {
+                    ArgKind::Opt {
+                        require_equals,
+                        default_missing,
+                        ..
+                    } => {
+                        if !require_equals && default_missing.is_none() {
+                            any_val = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for k in 0..node.globals.len() {
+                match node.globals[k].kind {
+                    ArgKind::Opt {
+                        require_equals,
+                        default_missing,
+                        ..
+                    } => {
+                        if !require_equals && default_missing.is_none() {
+                            any_val = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for k in 0..node.commands.len() {
+                if vtop < 32 {
+                    vstack[vtop] = Some(node.commands[k].spec);
+                    vtop += 1;
+                }
+            }
+        }
+        if any_val {
+            out.write_str("      ");
+            let mut wstack: [Option<&'static AppSpec>; 32] = [None; 32];
+            let mut wtop: usize = 1;
+            wstack[0] = Some(root);
+            for _ in 0..64 {
+                if wtop == 0 {
+                    break;
+                }
+                wtop -= 1;
+                if wtop >= 32 {
+                    break;
+                }
+                let Some(node) = wstack[wtop] else {
+                    continue;
+                };
+                write_bash_value_flags(node.args, &mut first_val_flag, out);
+                write_bash_value_flags(node.globals, &mut first_val_flag, out);
+                for k in 0..node.commands.len() {
+                    if wtop < 32 {
+                        wstack[wtop] = Some(node.commands[k].spec);
+                        wtop += 1;
+                    }
+                }
+            }
+            out.write_str(") ((i++)) ;;\n");
+        }
+    }
+
+    out.write_str(
+        "      --) break ;;\n      -*) ;;\n      *) cmd=\"${cmd}_${COMP_WORDS[i]}\" ;;\n    esac\n  done\n  case \"$cmd\" in\n",
+    );
+
+    let mut stack: [Option<(&'static AppSpec, &'static [&'static str])>; 32] = [None; 32];
+    let mut top: usize = 1;
+    stack[0] = Some((root, &[]));
+
+    for _ in 0..64 {
+        if top == 0 {
+            break;
+        }
+        top -= 1;
+        if top >= 32 {
+            break;
+        }
+        let Some((node, node_aliases)) = stack[top] else {
+            continue;
+        };
+
+        out.write_str("    ");
+        write_joined_path(node, b'_', out);
+        for a in 0..node_aliases.len() {
+            out.write_byte(b'|');
+            write_joined_parent_path(node, b'_', out);
+            out.write_str(node_aliases[a]);
+        }
+        out.write_str(")\n      COMPREPLY=( $(compgen -W \"--help -h");
+        if node.version.is_some() {
+            out.write_str(" --version -V");
+        }
+        write_bash_flags(node.args, out);
+        write_bash_flags(node.globals, out);
+        write_bash_ancestors(node, out);
+        let cmds = node.commands;
+        for i in 0..cmds.len() {
+            if cmds[i].hidden {
+                continue;
+            }
+            out.write_byte(b' ');
+            out.write_str(cmds[i].name);
+            let aliases = cmds[i].aliases;
+            for j in 0..aliases.len() {
+                out.write_byte(b' ');
+                out.write_str(aliases[j]);
+            }
+        }
+        out.write_str("\" -- \"$cur\") )\n      ;;\n");
+
+        for i in 0..node.commands.len() {
+            if !node.commands[i].hidden && top < 32 {
+                stack[top] = Some((node.commands[i].spec, node.commands[i].aliases));
+                top += 1;
+            }
+        }
+    }
+
+    out.write_str("  esac\n}\ncomplete -F _");
+    write_shell_ident(root.name, out);
+    out.write_str("_completions ");
+    out.write_str(root.name);
+    out.write_byte(b'\n');
+}
+
+fn write_joined_parent_path<W: ByteSink>(spec: &'static AppSpec, sep: u8, out: &mut W) {
+    let mut parts: [Option<&'static str>; 16] = [None; 16];
+    let mut depth: usize = 0;
+    let mut cur: Option<&'static AncestorSpec> = spec.parent;
+    for _ in 0..16 {
+        let Some(node) = cur else {
+            break;
+        };
+        if depth < 16 {
+            parts[depth] = Some(node.name);
+            depth += 1;
+        }
+        cur = node.parent;
+    }
+    for i in 0..depth {
+        if depth > 0 && i < depth {
+            let idx = depth - 1 - i;
+            if idx < 16 {
+                if let Some(name) = parts[idx] {
+                    out.write_str(name);
+                    out.write_byte(sep);
+                }
+            }
+        }
+    }
+}
+
+fn write_joined_path<W: ByteSink>(spec: &'static AppSpec, sep: u8, out: &mut W) {
+    write_joined_parent_path(spec, sep, out);
+    out.write_str(spec.name);
+}
+
+fn write_fish_ancestor_cond<W: ByteSink>(
+    spec: &'static AppSpec,
+    aliases: &'static [&'static str],
+    out: &mut W,
+) {
+    let mut parts: [Option<&'static str>; 16] = [None; 16];
+    let mut depth: usize = 0;
+    let mut cur: Option<&'static AncestorSpec> = spec.parent;
+    for _ in 0..16 {
+        let Some(node) = cur else {
+            break;
+        };
+        if node.parent.is_some() && depth < 16 {
+            parts[depth] = Some(node.name);
+            depth += 1;
+        }
+        cur = node.parent;
+    }
+    for i in 0..depth {
+        if depth > 0 && i < depth {
+            let idx = depth - 1 - i;
+            if idx < 16 {
+                if let Some(name) = parts[idx] {
+                    out.write_str("__fish_seen_subcommand_from ");
+                    out.write_str(name);
+                    out.write_str("; and ");
+                }
+            }
+        }
+    }
+    out.write_str("__fish_seen_subcommand_from ");
+    out.write_str(spec.name);
+    for a in 0..aliases.len() {
+        out.write_byte(b' ');
+        out.write_str(aliases[a]);
+    }
+}
+
+fn write_fish_not_children<W: ByteSink>(node: &'static AppSpec, out: &mut W) {
+    let cmds = node.commands;
+    let mut any = false;
+    for i in 0..cmds.len() {
+        if !cmds[i].hidden {
+            any = true;
+            break;
+        }
+    }
+    if !any {
+        return;
+    }
+    out.write_str("; and not __fish_seen_subcommand_from");
+    for i in 0..cmds.len() {
+        if cmds[i].hidden {
+            continue;
+        }
+        out.write_byte(b' ');
+        out.write_str(cmds[i].name);
+        let als = cmds[i].aliases;
+        for j in 0..als.len() {
+            out.write_byte(b' ');
+            out.write_str(als[j]);
+        }
+    }
+}
+
+#[inline(never)]
+fn write_fish_spec<W: ByteSink>(
+    root_name: &str,
+    sub_spec: Option<(&'static AppSpec, &'static [&'static str])>,
+    s: &Spec,
+    out: &mut W,
+) {
+    if s.hidden {
+        return;
+    }
+    match s.kind {
+        ArgKind::Pos { .. } => {}
+        ArgKind::Toggle { neg, .. } => {
+            out.write_str("complete -c ");
+            out.write_str(root_name);
+            if let Some((sp, als)) = sub_spec {
+                out.write_str(" -n \"");
+                write_fish_ancestor_cond(sp, als, out);
+                out.write_byte(b'"');
+            }
+            if let Some(sh) = s.short {
+                out.write_str(" -s ");
+                out.write_str(sh);
+            }
+            if let Some(lg) = s.long {
+                out.write_str(" -l ");
+                out.write_str(lg);
+            }
+            if s.help.len() > 0 {
+                out.write_str(" -d '");
+                write_fish_escaped(s.help, out);
+                out.write_byte(b'\'');
+            }
+            out.write_byte(b'\n');
+
+            out.write_str("complete -c ");
+            out.write_str(root_name);
+            if let Some((sp, als)) = sub_spec {
+                out.write_str(" -n \"");
+                write_fish_ancestor_cond(sp, als, out);
+                out.write_byte(b'"');
+            }
+            out.write_str(" -l ");
+            out.write_str(neg);
+            out.write_byte(b'\n');
+        }
+        _ => {
+            out.write_str("complete -c ");
+            out.write_str(root_name);
+            if let Some((sp, als)) = sub_spec {
+                out.write_str(" -n \"");
+                write_fish_ancestor_cond(sp, als, out);
+                out.write_byte(b'"');
+            }
+            if let Some(sh) = s.short {
+                out.write_str(" -s ");
+                out.write_str(sh);
+            }
+            if let Some(lg) = s.long {
+                out.write_str(" -l ");
+                out.write_str(lg);
+            }
+            match s.kind {
+                ArgKind::Opt {
+                    possible_values,
+                    ..
+                } => {
+                    out.write_str(" -r");
+                    if possible_values.len() > 0 {
+                        out.write_str(" -f -a \"");
+                        for k in 0..possible_values.len() {
+                            if k > 0 {
+                                out.write_byte(b' ');
+                            }
+                            out.write_str(possible_values[k]);
+                        }
+                        out.write_byte(b'"');
+                    }
+                }
+                _ => {}
+            }
+            if s.help.len() > 0 {
+                out.write_str(" -d '");
+                write_fish_escaped(s.help, out);
+                out.write_byte(b'\'');
+            }
+            out.write_byte(b'\n');
+        }
+    }
+    let aliases = s.aliases;
+    for j in 0..aliases.len() {
+        out.write_str("complete -c ");
+        out.write_str(root_name);
+        if let Some((sp, als)) = sub_spec {
+            out.write_str(" -n \"");
+            write_fish_ancestor_cond(sp, als, out);
+            out.write_byte(b'"');
+        }
+        out.write_str(" -l ");
+        out.write_str(aliases[j]);
+        out.write_byte(b'\n');
+    }
+}
+
+fn write_fish<W: ByteSink>(root: &'static AppSpec, out: &mut W) {
+    for i in 0..root.globals.len() {
+        write_fish_spec(root.name, None, &root.globals[i], out);
+    }
+    for i in 0..root.args.len() {
+        write_fish_spec(root.name, None, &root.args[i], out);
+    }
+
+    let mut stack: [Option<(&'static AppSpec, &'static [&'static str])>; 32] = [None; 32];
+    let mut top: usize = 1;
+    stack[0] = Some((root, &[]));
+
+    for _ in 0..64 {
+        if top == 0 {
+            break;
+        }
+        top -= 1;
+        if top >= 32 {
+            break;
+        }
+        let Some((node, node_aliases)) = stack[top] else {
+            continue;
+        };
+
+        for i in 0..node.commands.len() {
+            let sub = &node.commands[i];
+            if sub.hidden {
+                continue;
+            }
+            out.write_str("complete -c ");
+            out.write_str(root.name);
+            if node.parent.is_some() {
+                out.write_str(" -n \"");
+                write_fish_ancestor_cond(node, node_aliases, out);
+                write_fish_not_children(node, out);
+                out.write_byte(b'"');
+            } else {
+                out.write_str(" -n \"__fish_use_subcommand\"");
+            }
+            out.write_str(" -f -a ");
+            out.write_str(sub.name);
+            if sub.help.len() > 0 {
+                out.write_str(" -d '");
+                write_fish_escaped(sub.help, out);
+                out.write_byte(b'\'');
+            }
+            out.write_byte(b'\n');
+
+            let sub_aliases = sub.aliases;
+            for k in 0..sub_aliases.len() {
+                out.write_str("complete -c ");
+                out.write_str(root.name);
+                if node.parent.is_some() {
+                    out.write_str(" -n \"");
+                    write_fish_ancestor_cond(node, node_aliases, out);
+                    write_fish_not_children(node, out);
+                    out.write_byte(b'"');
+                } else {
+                    out.write_str(" -n \"__fish_use_subcommand\"");
+                }
+                out.write_str(" -f -a ");
+                out.write_str(sub_aliases[k]);
+                out.write_byte(b'\n');
+            }
+
+            let sub_globals = sub.spec.globals;
+            for j in 0..sub_globals.len() {
+                write_fish_spec(
+                    root.name,
+                    Some((sub.spec, sub.aliases)),
+                    &sub_globals[j],
+                    out,
+                );
+            }
+            let sub_args = sub.spec.args;
+            for j in 0..sub_args.len() {
+                write_fish_spec(root.name, Some((sub.spec, sub.aliases)), &sub_args[j], out);
+            }
+
+            if top < 32 {
+                stack[top] = Some((sub.spec, sub.aliases));
+                top += 1;
+            }
+        }
+    }
+}
+
+#[inline(never)]
+pub fn write_zsh_spec<W: ByteSink>(s: &Spec, out: &mut W) {
+    if s.hidden {
+        return;
+    }
+    match s.kind {
+        ArgKind::Pos { .. } => {}
+        ArgKind::Toggle { neg, .. } => {
+            if let Some(lg) = s.long {
+                out.write_str("    '--");
+                out.write_str(lg);
+                out.write_str("[");
+                write_zsh_escaped(s.help, out);
+                out.write_str("]' \\\n");
+            }
+            out.write_str("    '--");
+            out.write_str(neg);
+            out.write_str("' \\\n");
+        }
+        ArgKind::Opt {
+            value_name,
+            possible_values,
+            ..
+        } => {
+            if let Some(lg) = s.long {
+                out.write_str("    '--");
+                out.write_str(lg);
+                out.write_str("[");
+                write_zsh_escaped(s.help, out);
+                out.write_str("]");
+                if possible_values.len() > 0 {
+                    out.write_str(":value:(");
+                    for k in 0..possible_values.len() {
+                        if k > 0 {
+                            out.write_byte(b' ');
+                        }
+                        out.write_str(possible_values[k]);
+                    }
+                    out.write_byte(b')');
+                } else {
+                    out.write_byte(b':');
+                    out.write_str(value_name);
+                    out.write_byte(b':');
+                }
+                out.write_str("' \\\n");
+            } else if let Some(sh) = s.short {
+                out.write_str("    '-");
+                out.write_str(sh);
+                out.write_str("[");
+                write_zsh_escaped(s.help, out);
+                out.write_str("]");
+                if possible_values.len() > 0 {
+                    out.write_str(":value:(");
+                    for k in 0..possible_values.len() {
+                        if k > 0 {
+                            out.write_byte(b' ');
+                        }
+                        out.write_str(possible_values[k]);
+                    }
+                    out.write_byte(b')');
+                } else {
+                    out.write_byte(b':');
+                    out.write_str(value_name);
+                    out.write_byte(b':');
+                }
+                out.write_str("' \\\n");
+            }
+        }
+        _ => {
+            if let Some(lg) = s.long {
+                out.write_str("    '--");
+                out.write_str(lg);
+                out.write_str("[");
+                write_zsh_escaped(s.help, out);
+                out.write_str("]' \\\n");
+            } else if let Some(sh) = s.short {
+                out.write_str("    '-");
+                out.write_str(sh);
+                out.write_str("[");
+                write_zsh_escaped(s.help, out);
+                out.write_str("]' \\\n");
+            }
+        }
+    }
+}
+
+fn write_zsh<W: ByteSink>(root: &'static AppSpec, out: &mut W) {
+    out.write_str("#compdef ");
+    out.write_str(root.name);
+    out.write_str("\n\n_");
+    write_shell_ident(root.name, out);
+    out.write_str("() {\n  _arguments \\\n");
+    for i in 0..root.globals.len() {
+        write_zsh_spec(&root.globals[i], out);
+    }
+    for i in 0..root.args.len() {
+        write_zsh_spec(&root.args[i], out);
+    }
+    out.write_str("    '--help[Print help]' \\\n");
+    if root.version.is_some() {
+        out.write_str("    '--version[Print version]' \\\n");
+    }
+    let mut has_vis = false;
+    for i in 0..root.commands.len() {
+        if !root.commands[i].hidden {
+            has_vis = true;
+        }
+    }
+    if has_vis {
+        out.write_str(
+            "    '1: :->cmds' \\\n    '*::arg:->args'\n  case $state in\n    cmds)\n      local -a commands=(\n",
+        );
+        let cmds = root.commands;
+        for i in 0..cmds.len() {
+            if cmds[i].hidden {
+                continue;
+            }
+            out.write_str("        '");
+            out.write_str(cmds[i].name);
+            out.write_byte(b':');
+            write_zsh_escaped(cmds[i].help, out);
+            out.write_str("'\n");
+            let aliases = cmds[i].aliases;
+            for k in 0..aliases.len() {
+                out.write_str("        '");
+                out.write_str(aliases[k]);
+                out.write_byte(b':');
+                write_zsh_escaped(cmds[i].help, out);
+                out.write_str("'\n");
+            }
+        }
+        out.write_str("      )\n      _describe 'command' commands\n      ;;\n  esac\n}\n");
+    } else {
+        out.write_str("    '*:file:_files'\n}\n");
+    }
+}
+
+pub fn write_completions<W: ByteSink>(shell: Shell, root: &'static AppSpec, out: &mut W) {
+    match shell {
+        Shell::Bash => write_bash(root, out),
+        Shell::Zsh => write_zsh(root, out),
+        Shell::Fish => write_fish(root, out),
+    }
+}

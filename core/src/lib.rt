@@ -1,0 +1,28 @@
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod error;
+pub mod global;
+pub mod help;
+pub mod lex;
+pub mod parse;
+pub mod spec;
+pub mod stream;
+#[cfg(test)]
+mod tests;
+
+pub use error::{Error, ErrorKind, Outcome};
+pub use global::{
+    ChainedGlobals, FallbackAction, GlobalSink, NoFallback, NoGlobals, SubcommandFallback,
+};
+pub use help::{
+    ByteSink, resolve_help_subcommand, write_error, write_error_with_hint, write_help,
+    write_usage_line, write_version,
+};
+pub use lex::{LexError, Lexer, Token, ValuePolicy, is_negative_number};
+pub use parse::{
+    CountInt, FromBytes, Slot, SplitByte, any_alias_eq, bytes_eq, bytes_eq_ignore_ascii_case,
+    long_eq, parse_bytes, parse_env_toggle, short_eq,
+};
+pub use spec::{AncestorSpec, AppSpec, ArgKind, Spec, SubcmdSpec};
+pub use stream::{ArgStream, SliceStream};

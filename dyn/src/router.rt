@@ -1,0 +1,592 @@
+use clasp::{Clasp, EnvStream, VecSink, auto_layout, write_stderr, write_stdout};
+use clasp_complete::Shell;
+use clasp_core::{
+    AncestorSpec, AppSpec, ArgKind, ArgStream, ByteSink, Error, ErrorKind, FallbackAction,
+    GlobalSink, Lexer, Outcome, SliceStream, SubcommandFallback, any_alias_eq, bytes_eq,
+    resolve_help_subcommand, write_usage_line, write_version,
+};
+use clasp_fmt::{ColorChoice, LayoutConfig, write_styled_help_full, write_styled_help_mode};
+use clasp_suggest::{suggest_distance, suggest_for_error};
+use core::mem;
+use core::str::from_utf8;
+use crate::command::{CommandLoader, CommandSummary, DynCommand};
+use crate::complete::write_hybrid_completions;
+use crate::engine::{parse_dyn_into, resolve_dyn_help};
+use crate::error::{DynError, DynOutcome, write_dyn_error};
+use crate::matches::Matches;
+use std::process::exit;
+
+#[derive(Drop)]
+enum DynDispatch {
+    Matched(Matches),
+    Help(String),
+    Version(String, String),
+    Error(DynError),
+}
+
+#[derive(Drop)]
+pub struct DynRouter {
+    static_spec: &'static AppSpec,
+    static_ancestor: &'static AncestorSpec,
+    subcommand_heading: Option<String>,
+    commands: Vec<DynCommand>,
+    loaders: Vec<Box<dyn CommandLoader + Drop>>,
+    layout: LayoutConfig,
+    pending: Option<DynDispatch>,
+}
+
+impl DynRouter {
+    pub fn for_static(
+        static_spec: &'static AppSpec,
+        static_ancestor: &'static AncestorSpec,
+    ) -> DynRouter {
+        DynRouter {
+            static_spec,
+            static_ancestor,
+            subcommand_heading: None,
+            commands: Vec::new(),
+            loaders: Vec::new(),
+            layout: LayoutConfig::plain(80),
+            pending: None,
+        }
+    }
+
+    pub fn subcommand_heading(mut self, title: &str) -> DynRouter {
+        self.subcommand_heading = Some(String::from(title));
+        self
+    }
+
+    pub fn command(mut self, cmd: DynCommand) -> DynRouter {
+        self.commands.push(cmd);
+        self
+    }
+
+    pub fn loader<L: CommandLoader + Drop + 'static>(mut self, loader: L) -> DynRouter {
+        self.loaders.push(Box::new(loader));
+        self
+    }
+
+    pub fn collect_summaries(&self) -> Vec<CommandSummary> {
+        let mut out = Vec::new();
+        for i in 0..self.commands.len() {
+            if !self.commands[i].hidden {
+                out.push(CommandSummary {
+                    name: self.commands[i].name.clone(),
+                    aliases: self.commands[i].aliases.clone(),
+                    about: self.commands[i].about.clone(),
+                    hidden: false,
+                });
+            }
+        }
+        for i in 0..self.loaders.len() {
+            let items = self.loaders[i].list_commands();
+            for j in 0..items.len() {
+                if !items[j].hidden {
+                    out.push(items[j].clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn render_root_help(&self, layout: &LayoutConfig) -> String {
+        self.render_root_help_mode(false, layout)
+    }
+
+    pub fn render_root_help_mode(&self, short_mode: bool, layout: &LayoutConfig) -> String {
+        let summaries = self.collect_summaries();
+        let mut descs: Vec<String> = Vec::new();
+        for i in 0..summaries.len() {
+            let mut desc = summaries[i].about.clone();
+            if !short_mode && summaries[i].aliases.len() > 0 {
+                if desc.as_bytes().len() > 0 {
+                    desc.push(' ');
+                }
+                desc.push_str(layout.theme.meta);
+                desc.push_str("[aliases: ");
+                for j in 0..summaries[i].aliases.len() {
+                    if j > 0 {
+                        desc.push_str(", ");
+                    }
+                    desc.push_str(summaries[i].aliases[j].as_str());
+                }
+                desc.push(']');
+                desc.push_str(layout.theme.reset);
+            }
+            descs.push(desc);
+        }
+        let mut pairs: Vec<(&str, &str)> = Vec::new();
+        let n = if summaries.len() < descs.len() {
+            summaries.len()
+        } else {
+            descs.len()
+        };
+        for i in 0..n {
+            pairs.push((summaries[i].name.as_str(), descs[i].as_str()));
+        }
+        let heading = match &self.subcommand_heading {
+            Some(h) => Some(h.as_str()),
+            None => None,
+        };
+        let mut sink = VecSink::new();
+        write_styled_help_full(
+            self.static_spec,
+            short_mode,
+            heading,
+            pairs.as_slice(),
+            layout,
+            &mut sink,
+        );
+        match String::from_utf8(sink.as_bytes().to_vec()) {
+            Ok(s) => s,
+            Err(_) => String::new(),
+        }
+    }
+
+    pub fn write_completions<W: ByteSink>(&self, shell: Shell, out: &mut W) {
+        let summaries = self.collect_summaries();
+        let mut loaded: Vec<DynCommand> = Vec::new();
+        for i in 0..self.loaders.len() {
+            let items = self.loaders[i].list_commands();
+            for j in 0..items.len() {
+                if !items[j].hidden {
+                    if let Some(cmd) = self.loaders[i].load_command(items[j].name.as_str()) {
+                        loaded.push(cmd);
+                    }
+                }
+            }
+        }
+        write_hybrid_completions(
+            shell,
+            self.static_spec,
+            summaries.as_slice(),
+            self.commands.as_slice(),
+            loaded.as_slice(),
+            out,
+        );
+    }
+
+    fn load_from_loaders(&self, raw: &[u8]) -> Option<DynCommand> {
+        let Ok(name_str) = from_utf8(raw) else {
+            return None;
+        };
+        for i in 0..self.loaders.len() {
+            if let Some(loaded) = self.loaders[i].load_command(name_str) {
+                return Some(loaded);
+            }
+            let items = self.loaders[i].list_commands();
+            for j in 0..items.len() {
+                if items[j].matches_name(raw) {
+                    if let Some(loaded) = self.loaders[i].load_command(items[j].name.as_str()) {
+                        return Some(loaded);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn suggest_root_command(&self, input: &[u8]) -> Option<String> {
+        if input.len() == 0 {
+            return None;
+        }
+        let mut best_dist: u8 = 3;
+        let mut best: Option<String> = None;
+        let mut has_any = false;
+        for i in 0..self.static_spec.commands.len() {
+            if self.static_spec.commands[i].hidden {
+                continue;
+            }
+            has_any = true;
+            let name = self.static_spec.commands[i].name;
+            if let Some(d) = suggest_distance(input, name.as_bytes()) {
+                if d < best_dist {
+                    best_dist = d;
+                    best = Some(String::from(name));
+                }
+            }
+            let aliases = self.static_spec.commands[i].aliases;
+            for j in 0..aliases.len() {
+                if let Some(d) = suggest_distance(input, aliases[j].as_bytes()) {
+                    if d < best_dist {
+                        best_dist = d;
+                        best = Some(String::from(aliases[j]));
+                    }
+                }
+            }
+        }
+        let summaries = self.collect_summaries();
+        if summaries.len() > 0 {
+            has_any = true;
+        }
+        for i in 0..summaries.len() {
+            let name = summaries[i].name.as_str();
+            if let Some(d) = suggest_distance(input, name.as_bytes()) {
+                if d < best_dist {
+                    best_dist = d;
+                    best = Some(String::from(name));
+                }
+            }
+            for j in 0..summaries[i].aliases.len() {
+                let al = summaries[i].aliases[j].as_str();
+                if let Some(d) = suggest_distance(input, al.as_bytes()) {
+                    if d < best_dist {
+                        best_dist = d;
+                        best = Some(String::from(al));
+                    }
+                }
+            }
+        }
+        if has_any {
+            if let Some(d) = suggest_distance(input, b"help") {
+                if d < best_dist {
+                    best = Some(String::from("help"));
+                }
+            }
+        }
+        best
+    }
+
+    fn has_static_positionals(spec: &'static AppSpec) -> bool {
+        for i in 0..spec.args.len() {
+            match spec.args[i].kind {
+                ArgKind::Pos { .. } => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn has_visible_static_commands(spec: &'static AppSpec) -> bool {
+        for i in 0..spec.commands.len() {
+            if !spec.commands[i].hidden {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn format_static_usage(&self, spec: &'static AppSpec) -> String {
+        let mut sink = VecSink::new();
+        write_usage_line(spec, &mut sink);
+        if spec.parent.is_none()
+            && !Self::has_visible_static_commands(spec)
+            && self.collect_summaries().len() > 0
+        {
+            if spec.subcommand_required {
+                sink.write_str(" <COMMAND>");
+            } else {
+                sink.write_str(" [COMMAND]");
+            }
+        }
+        match String::from_utf8(sink.as_bytes().to_vec()) {
+            Ok(s) => s,
+            Err(_) => String::new(),
+        }
+    }
+
+    fn dispatch_help<'a, S: ArgStream<'a> + Drop>(&mut self, lex: &mut Lexer<'a, S>) {
+        let Some(first) = lex.take_raw_arg() else {
+            self.pending = Some(DynDispatch::Help(self.render_root_help(&self.layout)));
+            return;
+        };
+        if bytes_eq(first, b"--help") || bytes_eq(first, b"-h") {
+            let short_mode = bytes_eq(first, b"-h");
+            self.pending = Some(DynDispatch::Help(self.render_root_help_mode(
+                short_mode,
+                &self.layout,
+            )));
+            return;
+        }
+        for i in 0..self.static_spec.commands.len() {
+            if bytes_eq(first, self.static_spec.commands[i].name.as_bytes())
+                || any_alias_eq(self.static_spec.commands[i].aliases, first)
+            {
+                match resolve_help_subcommand(self.static_spec.commands[i].spec, lex) {
+                    Ok(target) => {
+                        let mut sink = VecSink::new();
+                        write_styled_help_mode(target, false, &self.layout, &mut sink);
+                        let text = match String::from_utf8(sink.as_bytes().to_vec()) {
+                            Ok(s) => s,
+                            Err(_) => String::new(),
+                        };
+                        self.pending = Some(DynDispatch::Help(text));
+                    }
+                    Err(e) => {
+                        let hint = match suggest_for_error(&e) {
+                            Some(s) => Some(String::from(s)),
+                            None => None,
+                        };
+                        let u = self.format_static_usage(e.spec);
+                        self.pending = Some(DynDispatch::Error(
+                            DynError::new(e.kind, e.target, e.detail)
+                                .with_suggestion(hint)
+                                .with_usage(u),
+                        ));
+                    }
+                }
+                return;
+            }
+        }
+        for i in 0..self.commands.len() {
+            if self.commands[i].matches_name(first) {
+                let outcome = resolve_dyn_help(
+                    &self.commands[i],
+                    lex,
+                    None,
+                    Some(self.static_ancestor),
+                    &self.layout,
+                    0,
+                );
+                self.pending = Some(match outcome {
+                    DynOutcome::Help(h) => DynDispatch::Help(h),
+                    DynOutcome::Version(n, v) => DynDispatch::Version(n, v),
+                    DynOutcome::Error(e) => DynDispatch::Error(e),
+                });
+                return;
+            }
+        }
+        if let Some(loaded) = self.load_from_loaders(first) {
+            let outcome = resolve_dyn_help(
+                &loaded,
+                lex,
+                None,
+                Some(self.static_ancestor),
+                &self.layout,
+                0,
+            );
+            self.pending = Some(match outcome {
+                DynOutcome::Help(h) => DynDispatch::Help(h),
+                DynOutcome::Version(n, v) => DynDispatch::Version(n, v),
+                DynOutcome::Error(e) => DynDispatch::Error(e),
+            });
+            return;
+        }
+        let hint = self.suggest_root_command(first);
+        let u = self.format_static_usage(self.static_spec);
+        self.pending = Some(DynDispatch::Error(
+            DynError::new(ErrorKind::UnknownCommand, first, "")
+                .with_suggestion(hint)
+                .with_usage(u),
+        ));
+    }
+
+    fn map_static_outcome<R: Clasp>(
+        &mut self,
+        res: Result<R, Outcome<'_>>,
+        layout: &LayoutConfig,
+    ) -> Result<(R, Option<Matches>), DynOutcome> {
+        let pending = mem::replace(&mut self.pending, None);
+        match res {
+            Ok(root) => match pending {
+                Some(DynDispatch::Matched(m)) => Ok((root, Some(m))),
+                _ => Ok((root, None)),
+            },
+            Err(Outcome::Handled) => match pending {
+                Some(DynDispatch::Help(h)) => Err(DynOutcome::Help(h)),
+                Some(DynDispatch::Version(n, v)) => Err(DynOutcome::Version(n, v)),
+                Some(DynDispatch::Error(e)) => Err(DynOutcome::Error(e)),
+                _ => Err(DynOutcome::Error(DynError::new(ErrorKind::UnknownCommand, b"", ""))),
+            },
+            Err(Outcome::Help(spec)) => {
+                if spec.parent.is_none()
+                    && bytes_eq(spec.name.as_bytes(), self.static_spec.name.as_bytes())
+                {
+                    Err(DynOutcome::Help(self.render_root_help_mode(false, layout)))
+                } else {
+                    let mut sink = VecSink::new();
+                    write_styled_help_mode(spec, false, layout, &mut sink);
+                    let text = match String::from_utf8(sink.as_bytes().to_vec()) {
+                        Ok(s) => s,
+                        Err(_) => String::new(),
+                    };
+                    Err(DynOutcome::Help(text))
+                }
+            }
+            Err(Outcome::ShortHelp(spec)) => {
+                if spec.parent.is_none()
+                    && bytes_eq(spec.name.as_bytes(), self.static_spec.name.as_bytes())
+                {
+                    Err(DynOutcome::Help(self.render_root_help_mode(true, layout)))
+                } else {
+                    let mut sink = VecSink::new();
+                    write_styled_help_mode(spec, true, layout, &mut sink);
+                    let text = match String::from_utf8(sink.as_bytes().to_vec()) {
+                        Ok(s) => s,
+                        Err(_) => String::new(),
+                    };
+                    Err(DynOutcome::Help(text))
+                }
+            }
+            Err(Outcome::Version(name, ver)) => {
+                Err(DynOutcome::Version(String::from(name), String::from(ver)))
+            }
+            Err(Outcome::Error(err)) => {
+                let is_root_dyn_cmd_miss = err.kind == ErrorKind::UnexpectedPositional
+                    && err.spec.parent.is_none()
+                    && !Self::has_static_positionals(self.static_spec)
+                    && (self.commands.len() > 0 || self.loaders.len() > 0);
+                let eff_kind = if is_root_dyn_cmd_miss {
+                    ErrorKind::UnknownCommand
+                } else {
+                    err.kind
+                };
+                let hint = if eff_kind == ErrorKind::UnknownCommand && err.spec.parent.is_none() {
+                    self.suggest_root_command(err.target)
+                } else {
+                    let static_hint = match suggest_for_error(&err) {
+                        Some(s) => Some(String::from(s)),
+                        None => None,
+                    };
+                    if static_hint.is_none()
+                        && err.kind == ErrorKind::UnknownFlag
+                        && err.short.is_none()
+                        && err.spec.parent.is_none()
+                    {
+                        self.suggest_root_command(err.target)
+                    } else {
+                        static_hint
+                    }
+                };
+                let usage = self.format_static_usage(err.spec);
+                let dyn_err = if let Some(ch) = err.short {
+                    DynError::unknown_short(ch)
+                        .with_suggestion(hint)
+                        .with_usage(usage)
+                } else {
+                    DynError::new(eff_kind, err.target, err.detail)
+                        .with_suggestion(hint)
+                        .with_usage(usage)
+                };
+                Err(DynOutcome::Error(dyn_err))
+            }
+        }
+    }
+
+    pub fn try_parse_slice<R: Clasp>(
+        &mut self,
+        args: &[&[u8]],
+        layout: LayoutConfig,
+    ) -> Result<(R, Option<Matches>), DynOutcome> {
+        self.layout = layout;
+        self.pending = None;
+        let mut lex = Lexer::new(SliceStream::new(args));
+        let res = R::try_parse_with(&mut lex, self);
+        self.map_static_outcome(res, &layout)
+    }
+
+    pub fn try_parse_env<R: Clasp>(
+        &mut self,
+        layout: LayoutConfig,
+    ) -> Result<(R, Option<Matches>), DynOutcome> {
+        self.layout = layout;
+        self.pending = None;
+        let mut lex = Lexer::new(EnvStream::from_env());
+        let res = R::try_parse_with(&mut lex, self);
+        self.map_static_outcome(res, &layout)
+    }
+
+    #[unconfined]
+    pub fn parse_env<R: Clasp>(&mut self) -> (R, Option<Matches>) {
+        self.parse_env_with_color(ColorChoice::Auto)
+    }
+
+    #[unconfined]
+    pub fn parse_env_with_color<R: Clasp>(&mut self, color: ColorChoice) -> (R, Option<Matches>) {
+        let help_layout = auto_layout(1, color);
+        match self.try_parse_env::<R>(help_layout) {
+            Ok(pair) => pair,
+            Err(DynOutcome::Help(text)) => {
+                write_stdout(text.as_bytes());
+                exit(0)
+            }
+            Err(DynOutcome::Version(name, ver)) => {
+                let mut out = VecSink::new();
+                write_version(name.as_str(), ver.as_str(), &mut out);
+                write_stdout(out.as_bytes());
+                exit(0)
+            }
+            Err(DynOutcome::Error(err)) => {
+                let err_layout = auto_layout(2, color);
+                let mut out = VecSink::new();
+                write_dyn_error(&err, &err_layout, &mut out);
+                write_stderr(out.as_bytes());
+                exit(2)
+            }
+        }
+    }
+}
+
+impl<'a> SubcommandFallback<'a> for DynRouter {
+    fn dispatch_subcommand<S: ArgStream<'a> + Drop, G: GlobalSink<'a>>(
+        &mut self,
+        name: &'a [u8],
+        lex: &mut Lexer<'a, S>,
+        parent_globals: &mut G,
+    ) -> Result<FallbackAction, Error<'a>> {
+        if bytes_eq(name, b"help") {
+            self.dispatch_help(lex);
+            return Ok(FallbackAction::ShortCircuit);
+        }
+
+        for i in 0..self.commands.len() {
+            if self.commands[i].matches_name(name) {
+                match parse_dyn_into(
+                    &self.commands[i],
+                    lex,
+                    parent_globals,
+                    None,
+                    Some(self.static_ancestor),
+                    &self.layout,
+                ) {
+                    Ok(m) => {
+                        self.pending = Some(DynDispatch::Matched(m));
+                        return Ok(FallbackAction::Matched);
+                    }
+                    Err(DynOutcome::Help(h)) => {
+                        self.pending = Some(DynDispatch::Help(h));
+                        return Ok(FallbackAction::ShortCircuit);
+                    }
+                    Err(DynOutcome::Version(n, v)) => {
+                        self.pending = Some(DynDispatch::Version(n, v));
+                        return Ok(FallbackAction::ShortCircuit);
+                    }
+                    Err(DynOutcome::Error(e)) => {
+                        self.pending = Some(DynDispatch::Error(e));
+                        return Ok(FallbackAction::ShortCircuit);
+                    }
+                }
+            }
+        }
+
+        if let Some(loaded) = self.load_from_loaders(name) {
+            match parse_dyn_into(
+                &loaded,
+                lex,
+                parent_globals,
+                None,
+                Some(self.static_ancestor),
+                &self.layout,
+            ) {
+                Ok(m) => {
+                    self.pending = Some(DynDispatch::Matched(m));
+                    return Ok(FallbackAction::Matched);
+                }
+                Err(DynOutcome::Help(h)) => {
+                    self.pending = Some(DynDispatch::Help(h));
+                    return Ok(FallbackAction::ShortCircuit);
+                }
+                Err(DynOutcome::Version(n, v)) => {
+                    self.pending = Some(DynDispatch::Version(n, v));
+                    return Ok(FallbackAction::ShortCircuit);
+                }
+                Err(DynOutcome::Error(e)) => {
+                    self.pending = Some(DynDispatch::Error(e));
+                    return Ok(FallbackAction::ShortCircuit);
+                }
+            }
+        }
+
+        Ok(FallbackAction::NotMatched)
+    }
+}
